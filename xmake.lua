@@ -4,7 +4,7 @@ set_languages("c++23")
 add_rules("mode.debug", "mode.release")
 set_warnings("allextra")
 
--- gconf v2 段契约已 vendored 进 mdreplay/gconf(保项目独立,不外伸 cpp/ 或别处)
+-- gconf v2 段契约:gconf/ 是上游仓库的 git submodule(含 market-trade 段 trade.h,分支 feat/market-trade-seg)。
 add_includedirs("gconf/include", "src")
 
 -- CSV 解析:手写逐行读(csv.hpp,getline + 引号感知切分,RFC4180-lite),全 header-only、零第三方依赖。

@@ -156,12 +156,12 @@ struct Output {
     auto* board = reinterpret_cast<v2::BookTickBoard*>(seg->base());
     return Output{std::move(*seg), std::make_unique<mdreplay::BookSink>(board)};
   }
-  if (kind == Kind::Book) {  // depth>1:走本地多档 DepthBoard,写全 depth 档
-    auto seg = mdreplay::ShmSegment::open(o.path, sizeof(mdreplay::DepthBoard), v2::SegKind::Board,
-                                          sizeof(mdreplay::DepthBoardSlot), gconf::sym::N_SYMS,
-                                          mdreplay::kDepthBoardSchemaHash, o.create);
+  if (kind == Kind::Book) {  // depth>1:走 gconf 多档 DepthBoard,写全 depth 档
+    auto seg = mdreplay::ShmSegment::open(o.path, sizeof(v2::DepthBoard), v2::SegKind::Board,
+                                          sizeof(v2::DepthBoardSlot), gconf::sym::N_SYMS,
+                                          v2::kDepthBoardSchemaHash, o.create);
     if (!seg) return std::unexpected(seg.error());
-    auto* board = reinterpret_cast<mdreplay::DepthBoard*>(seg->base());
+    auto* board = reinterpret_cast<v2::DepthBoard*>(seg->base());
     return Output{std::move(*seg), std::make_unique<mdreplay::DepthSink>(board)};
   }
   auto seg = mdreplay::ShmSegment::open(o.path, sizeof(v2::TradeRing), v2::SegKind::BcastRing,

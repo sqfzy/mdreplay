@@ -630,17 +630,18 @@ static void test_book_depth_of() {
 // 多档 Record → DepthSink → DepthBoard 写全档 + 读回逐档核对;claim_if_newer 去重(陈旧 update_id 不覆盖)。
 static void test_depth_board() {
   using namespace mdreplay;
+  namespace v2 = gconf::shm::v2;   // DepthBoard 已迁进 gconf
   Record r;
   r.kind = Kind::Book; r.ts_ns = 7000; r.update_id = 100; r.gid = 19;
   r.price_scale = 2; r.qty_scale = 0; r.depth = 10;
   for (std::size_t k = 0; k < 10; ++k) {  // 10 档:bid 递减、ask 递增,量各异
     r.bid_px[k] = 6884 - k; r.bid_qty[k] = 10 + k; r.ask_px[k] = 6885 + k; r.ask_qty[k] = 20 + k;
   }
-  auto      board = std::make_unique<DepthBoard>();
+  auto      board = std::make_unique<v2::DepthBoard>();
   DepthSink sink(board.get());
   CHECK(sink.write(r).has_value());
 
-  DepthBoardSlot out;
+  v2::DepthBoardSlot out;
   CHECK(board->slot[19].read(out));
   CHECK(out.exch_ns == 7000 && out.update_id == 100 && out.symbol_lid == 19 && out.depth == 10);
   CHECK(out.price_scale == 2 && out.qty_scale == 0);
@@ -658,13 +659,13 @@ static void test_depth_board() {
   // 满档 depth=25(kMaxDepth):全 25 档写入、逐档读回(更高 update_id 赢、覆盖旧值)
   Record full;
   full.kind = Kind::Book; full.ts_ns = 8000; full.update_id = 200; full.gid = 19;
-  full.price_scale = 2; full.qty_scale = 0; full.depth = kMaxDepth;  // 25
-  for (std::size_t k = 0; k < kMaxDepth; ++k) {
+  full.price_scale = 2; full.qty_scale = 0; full.depth = v2::kMaxDepth;  // 25
+  for (std::size_t k = 0; k < v2::kMaxDepth; ++k) {
     full.bid_px[k] = 6885 - k; full.bid_qty[k] = 15 + k; full.ask_px[k] = 6886 + k; full.ask_qty[k] = 25 + k;
   }
   CHECK(sink.write(full).has_value());
   CHECK(board->slot[19].read(out));
-  CHECK(out.update_id == 200 && out.depth == kMaxDepth);
+  CHECK(out.update_id == 200 && out.depth == v2::kMaxDepth);
   CHECK(out.bid_px[0]  == 6885 && out.ask_px[0]  == 6886);  // L0
   CHECK(out.bid_px[24] == 6861 && out.ask_px[24] == 6910);  // L24(末档):6885-24 / 6886+24
   CHECK(out.bid_qty[24] == 39 && out.ask_qty[24] == 49);    // 量末档:15+24 / 25+24

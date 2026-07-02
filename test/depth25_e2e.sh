@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# depth25_e2e.sh —— 端到端集成测试:拟真 **25 档** book 数据 → mdreplay → mdreplay 本地 DepthBoard
+# depth25_e2e.sh —— 端到端集成测试:拟真 **25 档** book 数据 → mdreplay → gconf DepthBoard
 # → 另一进程按 DepthBoard 布局读回,逐档逐字段核对(含 depth=25、update_id 真值、L0/L12/L24 全档价量、
 #   claim_if_newer 去重)。
 #
 # depth_e2e.sh 验 5 档;本脚本验引擎/段的**最大档数 25**(kMaxDepth)端到端——
-# 「mdreplay 写出的 25 档段真能被独立消费者按 mdreplay::DepthBoardSlot 布局逐档读懂」。退出码 0=通过。
+# 「mdreplay 写出的 25 档段真能被独立消费者按 gconf DepthBoardSlot 布局逐档读懂」。退出码 0=通过。
 # fixture 自包含、确定性(价用整数分生成,严格单调,不依赖 formatted 源数据)。
 set -uo pipefail
 
@@ -62,16 +62,16 @@ EOF
 "$BIN" --config "$TMP/config.toml" \
   2>&1 | grep -E 'DepthBoard|done' || die "mdreplay 回放失败(或未走 DepthBoard)"
 
-# ── 编译独立消费者，按 mdreplay::DepthBoard 布局逐档读回 ─────────────────────────────────
+# ── 编译独立消费者，按 gconf DepthBoard 布局逐档读回 ─────────────────────────────────
 echo "[2/3] 编译消费者(独立按 DepthBoard 布局读 25 档)"
 cat > "$TMP/reader.cpp" <<'CPP'
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include "output/depth_board.h"
-using mdreplay::DepthBoard;
-using mdreplay::DepthBoardSlot;
+#include <gconf/shm/v2/depth_board.h>
+using gconf::shm::v2::DepthBoard;
+using gconf::shm::v2::DepthBoardSlot;
 int main(int argc, char** argv) {
   int fd = ::shm_open(argv[1], O_RDONLY, 0);
   if (fd < 0) { std::perror("shm_open"); return 2; }

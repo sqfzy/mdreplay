@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# depth_e2e.sh —— 端到端集成测试:拟真多档 book 数据 → mdreplay → mdreplay 本地 DepthBoard 多档段
+# depth_e2e.sh —— 端到端集成测试:拟真多档 book 数据 → mdreplay → gconf DepthBoard 多档段
 # → 另一进程按 DepthBoard 布局读回,逐档逐字段核对(含 update_id 真值、LID 索引、全档价量、claim_if_newer 去重)。
 #
 # booktick_e2e.sh 验单档 BBO(BookTickBoard);本脚本验 depth>1 走的多档段 DepthBoard ——
-# 「mdreplay 二进制写出的多档段真能被独立消费者按 mdreplay::DepthBoardSlot 布局读懂」。退出码 0=通过。
+# 「mdreplay 二进制写出的多档段真能被独立消费者按 gconf DepthBoardSlot 布局读懂」。退出码 0=通过。
 set -uo pipefail
 
 readonly DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # 脚本在 test/,工程根在上一级
@@ -37,16 +37,16 @@ EOF
 "$BIN" --config "$TMP/config.toml" \
   2>&1 | grep -E 'DepthBoard|done' || die "mdreplay 回放失败(或未走 DepthBoard)"
 
-# ── 编译独立消费者，按 mdreplay::DepthBoard 布局读回 ──────────────────────────────────────
+# ── 编译独立消费者，按 gconf DepthBoard 布局读回 ──────────────────────────────────────
 echo "[2/3] 编译消费者(独立按 DepthBoard 布局读)"
 cat > "$TMP/reader.cpp" <<'CPP'
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include "output/depth_board.h"
-using mdreplay::DepthBoard;
-using mdreplay::DepthBoardSlot;
+#include <gconf/shm/v2/depth_board.h>
+using gconf::shm::v2::DepthBoard;
+using gconf::shm::v2::DepthBoardSlot;
 int main(int argc, char** argv) {
   int fd = ::shm_open(argv[1], O_RDONLY, 0);
   if (fd < 0) { std::perror("shm_open"); return 2; }

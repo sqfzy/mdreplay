@@ -20,11 +20,13 @@
 
 #include <gconf/shm/v2/booktick_board.h>
 #include <gconf/shm/v2/seg_header.h>
-#include <gconf/shm/v2/trade.h>  // 临时:gconf v1.2.2 无 market trade 段,暂用旧 vendored TradeRing
+#include <gconf/shm/v2/trade.h>  // gconf market taker-trade 段(TradeRing);gconf submodule feat/market-trade-seg
 
 #include "core/error.hpp"
 #include "core/record.hpp"
-#include "output/depth_board.h"  // mdreplay 本地多档段(depth>1 走它)
+#include <gconf/shm/v2/depth_board.h>  // gconf 多档段 DepthBoard(depth>1 走它)
+static_assert(mdreplay::kMaxDepth == gconf::shm::v2::kMaxDepth,
+              "Record 档数上限须与 gconf DepthBoard 段一致(DepthSink 按 Record.data() 全档拷进段)");
 #include "output/sink.hpp"
 
 namespace mdreplay {
@@ -62,6 +64,9 @@ public:
 
     auto* hdr = static_cast<v2::SegHeader*>(base);
     if (create) {
+      // 铁律 1(逐字节可复现):now_ns=0 → 段头 created_ns=0;jt_dev3 seg_header 无 creator_pid/heartbeat
+      // 等非确定字段,故段头逐字节确定,无需额外清零。(若日后 gconf seg_header 引入 pid/心跳字段,
+      // 须在此清零它们,否则两遍产物字节不一致。)
       v2::seg_init(*hdr, kind, entry_size, capacity, schema_hash, 0);
     } else {
       const v2::SegError e = v2::seg_check(*hdr, kind, entry_size, capacity, schema_hash);
@@ -134,7 +139,7 @@ private:
 // 与 BookSink 同套 claim_if_newer(update_id) 去重语义,只是写全 depth 档而非截断 L0。
 class DepthSink : public Sink {
 public:
-  explicit DepthSink(DepthBoard* board) : board_(board) {}
+  explicit DepthSink(gconf::shm::v2::DepthBoard* board) : board_(board) {}
   Result<void> write(const Record& r) override {
     std::uint64_t replaced_old = 0;  // claim_if_newer 出参:单写者回放用不到
     if (board_->claim_if_newer(r.gid, r.update_id, replaced_old))  // r.gid 即 LID
@@ -155,7 +160,7 @@ public:
   [[nodiscard]] std::uint64_t deduped() const noexcept { return deduped_; }
 
 private:
-  DepthBoard*   board_;
+  gconf::shm::v2::DepthBoard*   board_;
   std::uint64_t deduped_{0};
 };
 
