@@ -114,7 +114,7 @@ public:
     if (board_->claim_if_newer(r.gid, r.update_id, replaced_old))  // r.gid 即 LID
       board_->slot[r.gid].write(r.ts_ns, r.update_id, r.bid_px[0], r.bid_qty[0], r.ask_px[0],
                                 r.ask_qty[0], 0, 0, 0,  // kernel/shm/E 延迟:回放无
-                                r.gid, r.price_scale, r.qty_scale, 0 /*path_idx*/);
+                                r.gid, r.price_scale, r.qty_scale, 0 /*path_idx*/, 0 /*nic*/, 0 /*remote_ip*/);
     else
       ++deduped_;  // update_id ≤ 该 LID 已记录(非递增)→ **未写段**。clean 回放数据恒 0
     return {};
