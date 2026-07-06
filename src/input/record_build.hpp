@@ -97,7 +97,7 @@ template <class MarkerFn>
 
 [[nodiscard]] inline std::expected<Record, SkipReason> make_trade_record(
     std::int64_t ts, std::string_view sym, std::int64_t side, std::string_view px,
-    std::string_view qty) {
+    std::string_view qty, std::string_view trade_id = std::string_view{"0"}) {
   if (side != 0 && side != 1) return std::unexpected(SkipReason::BadField);
   const auto gid = gid_of(sym);
   if (!gid) return std::unexpected(SkipReason::UnknownSymbol);
@@ -116,6 +116,9 @@ template <class MarkerFn>
   r.qty_scale = *qsc;
   r.px = pv[0];
   r.qty = qv[0];
+  std::uint64_t tid = 0;   // 交易所成交 ID;解析失败(空/非数)→ 0
+  std::from_chars(trade_id.data(), trade_id.data() + trade_id.size(), tid);
+  r.trade_id = tid;
   return r;
 }
 

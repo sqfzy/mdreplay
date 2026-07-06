@@ -108,6 +108,7 @@ inline void split_csv(std::string_view line, std::vector<std::string_view>& fiel
 struct CsvCols {
   std::size_t                        ts = 0, symbol = 0;
   std::size_t                        side = 0, px = 0, qty = 0;  // trade
+  std::size_t                        trade_id = SIZE_MAX;        // trade 成交 ID 列(可选;缺=SIZE_MAX)
   std::size_t                        depth = 0, update_id = 0;   // book(档数 + 更新序号列)
   std::array<std::size_t, kMaxDepth> bid_px{}, bid_qty{}, ask_px{}, ask_qty{};
 };
@@ -142,6 +143,7 @@ struct CsvCols {
     const auto sd = idx("side"), px = idx("px"), q = idx("qty");
     if (!sd || !px || !q) return std::unexpected(Error::CsvSchema);
     c.side = *sd;  c.px = *px;  c.qty = *q;
+    if (const auto tid = idx("trade_id")) c.trade_id = *tid;   // 可选:旧 datas 无此列 → SIZE_MAX(填 0)
   }
   return c;
 }
@@ -185,7 +187,9 @@ private:
                              std::span(bqty_).first(cols_.depth), std::span(apx_).first(cols_.depth),
                              std::span(aqty_).first(cols_.depth));
     } else if (const auto side = detail::to_i64(fields_[cols_.side])) {
-      rec = make_trade_record(*ts, sym, *side, fields_[cols_.px], fields_[cols_.qty]);
+      const std::string_view tid = (cols_.trade_id != SIZE_MAX && cols_.trade_id < fields_.size())
+                                        ? fields_[cols_.trade_id] : std::string_view{"0"};
+      rec = make_trade_record(*ts, sym, *side, fields_[cols_.px], fields_[cols_.qty], tid);
     }
     if (!rec) { account_build_failure(*skips_, rec.error(), sym); return std::nullopt; }
     return *rec;

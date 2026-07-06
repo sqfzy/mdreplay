@@ -176,6 +176,7 @@ public:
     p.side             = r.side;
     p.price_scale      = r.price_scale;
     p.qty_scale        = r.qty_scale;
+    p.trade_id         = r.trade_id;
     ring_->publish(p);
     ++published_;
     return {};
