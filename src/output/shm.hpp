@@ -143,8 +143,8 @@ public:
   Result<void> write(const Record& r) override {
     std::uint64_t replaced_old = 0;  // claim_if_newer 出参:单写者回放用不到
     if (board_->claim_if_newer(r.gid, r.update_id, replaced_old))  // r.gid 即 LID
-      board_->slot[r.gid].write(r.ts_ns, r.update_id, r.gid, r.price_scale, r.qty_scale, r.depth,
-                                r.bid_px.data(), r.bid_qty.data(), r.ask_px.data(), r.ask_qty.data());
+      board_->slot[r.gid].write(r.ts_ns, 0 /*local_ns:回放无*/, r.update_id, r.gid, r.price_scale, r.qty_scale,
+                                r.depth, r.bid_px.data(), r.bid_qty.data(), r.ask_px.data(), r.ask_qty.data());
     else
       ++deduped_;  // update_id 非递增 → 未写段(同 BookSink 语义)
     return {};
