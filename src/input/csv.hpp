@@ -107,6 +107,7 @@ inline void split_csv(std::string_view line, std::vector<std::string_view>& fiel
 // 一行各需求字段在切分结果里的列下标(表头阶段一次解析)。book [0..depth) 有效。
 struct CsvCols {
   std::size_t                        ts = 0, symbol = 0;
+  std::size_t                        local_ns = SIZE_MAX;        // 本地到达时间列(定速键;必需)
   std::size_t                        side = 0, px = 0, qty = 0;  // trade
   std::size_t                        trade_id = SIZE_MAX;        // trade 成交 ID 列(可选;缺=SIZE_MAX)
   std::size_t                        depth = 0, update_id = 0;   // book(档数 + 更新序号列)
@@ -125,6 +126,9 @@ struct CsvCols {
   if (!ts || !sym) return std::unexpected(Error::CsvSchema);
   c.ts = *ts;
   c.symbol = *sym;
+  const auto ln_col = idx("local_ns");   // 定速一律按 local_ns → 两类都必需
+  if (!ln_col) return std::unexpected(Error::CsvSchema);
+  c.local_ns = *ln_col;
   if (kind == Kind::Book) {
     const auto uid = idx("update_id");  // book 段 BookTickBoard 需交易所更新序号真值
     if (!uid) return std::unexpected(Error::CsvSchema);
@@ -192,6 +196,8 @@ private:
       rec = make_trade_record(*ts, sym, *side, fields_[cols_.px], fields_[cols_.qty], tid);
     }
     if (!rec) { account_build_failure(*skips_, rec.error(), sym); return std::nullopt; }
+    if (cols_.local_ns < fields_.size())  // 本地到达时间(定速键, 必需);坏值→留 0 会令定速异常, 暴露数据问题
+      if (const auto ln = detail::to_i64(fields_[cols_.local_ns])) rec->arrival_ns = *ln;
     return *rec;
   }
 

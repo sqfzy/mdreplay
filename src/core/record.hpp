@@ -20,7 +20,8 @@ enum class Kind : std::uint8_t { Book, Trade };
 inline constexpr std::size_t kMaxDepth = 25;
 
 struct Record {
-  std::int64_t  ts_ns{0};            // epoch 纳秒(= gconf exch_ns)
+  std::int64_t  ts_ns{0};            // epoch 纳秒(= gconf exch_ns);归并/窗口过滤用(不再用于定速)
+  std::int64_t  arrival_ns{0};       // 本地到达时间(= raw local_ns);唯一定速键(clock 一律按它)
   std::uint64_t update_id{0};        // 交易所盘口更新序号(book 段 BookTickBoard 需真值;trade 不用)
   std::uint64_t trade_id{0};         // 交易所成交 ID(trade 用:OKX tradeId / BN t;book 不用)
   std::uint16_t gid{0};              // gconf 符号 id(book 用作 LID 索引 slot、trade 用作 GID)

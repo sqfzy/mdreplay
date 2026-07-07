@@ -47,6 +47,7 @@ void print_usage() {
       "下列为全局 flag,覆盖 config 同名项。\n"
       "  --config <path>                 配置文件(默认 config.toml)\n"
       "  --realtime <0~1>                全局节奏:1=原速,0.5=2×,0=尽快可复现(顶层 realtime)\n"
+      "                                  定速一律按 local_ns(本地到达):如实复现突发→槽覆盖;输入须含 local_ns 列\n"
       "  --init_ts <ts>                  手动数据原点(UTC datetime 或 epoch ns;对齐到回放开始的墙钟 now);\n"
       "                                  缺省=自动锚首个被回放事件(= 窗口内最早)\n"
       "  --log-level <trace|debug|info|warn|error>\n"
@@ -233,8 +234,8 @@ void replay(const Config& cfg, std::vector<std::unique_ptr<mdreplay::Source>> so
     const auto tagged = merger.next();
     if (!tagged) break;
     const mdreplay::Record& rec = tagged->rec;
-    if (first) { first = false; log_init_delay(cfg, rec.ts_ns); }  // 真正首条(已过窗口)→ 延迟准确
-    clock.pace_to(rec.ts_ns, mdreplay::g_stop_requested);
+    if (first) { first = false; log_init_delay(cfg, rec.arrival_ns); }  // 真正首条(已过窗口)→ 延迟准确
+    clock.pace_to(rec.arrival_ns, mdreplay::g_stop_requested);  // 按 local_ns(本地到达)定速:如实复现突发→槽覆盖
     if (mdreplay::stop_requested()) break;  // pacing 被信号打断 → 不发这条半路事件,停在干净边界
     if (!opens[tagged->unit].sink->write(rec)) ++write_fails;  // 按 unit 路由;写失败计数、不静默吞
     reporter.on_event(rec);
