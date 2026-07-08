@@ -235,7 +235,11 @@ void replay(const Config& cfg, std::vector<std::unique_ptr<mdreplay::Source>> so
     if (!tagged) break;
     const mdreplay::Record& rec = tagged->rec;
     if (first) { first = false; log_init_delay(cfg, rec.arrival_ns); }  // 真正首条(已过窗口)→ 延迟准确
-    clock.pace_to(rec.arrival_ns, mdreplay::g_stop_requested);  // 按 local_ns(本地到达)定速:如实复现突发→槽覆盖
+    // 按交易所 ts 定速(非 local_ns): 与离线的交易所-ts 分桶同一时钟, 跨秒 as-of 落回正确的秒。
+    // 3-way 实测: local_ns 定速 f8/f9 差 ~6e-2(BN as-of 跨秒错位); 交易所-ts 定速 f8/f9=0。
+    // (「同 ts 用 local_ns 微铺」的 last-as-base 变体实测全面更差, 已弃 —— merger 本就 ts 有序,
+    //  组内间距对 latest-wins 因子无益反而扰乱多通道投递。要 11 列严格 0 需无损直喂、不经 shm 轮询。)
+    clock.pace_to(rec.ts_ns, mdreplay::g_stop_requested);
     if (mdreplay::stop_requested()) break;  // pacing 被信号打断 → 不发这条半路事件,停在干净边界
     if (!opens[tagged->unit].sink->write(rec)) ++write_fails;  // 按 unit 路由;写失败计数、不静默吞
     reporter.on_event(rec);
