@@ -81,7 +81,7 @@ input/<fmt>  →  core(归并 + 节奏)  →  output(shm)
 
 1. **可复现是核心卖点**:`realtime=0`(尽快)下产出**逐字节确定** —— 归并序固定、`exch_ns` 取数据值、段头 `created_ns=0`。同一输入跑两遍逐字节一致;csv/json 经定点编码 → shm 段**数值无损**(尾随零归一,68.80→6880@scale2)。改动**任何**影响归并序、定点编码、段头初值的代码,都可能破坏这一保证 —— 改完务必重跑两遍对比字节。
 2. **book 必带 update_id，不清洗多档历史**:单档 BookTickBoard 仍按 latest-wins；多档 DepthLevelRing 必须发布每一行，包括重复或倒退 update ID，由严格消费者报告异常。
-3. **严格快速回放使用独立 sidecar**:普通广播环不背压；启用 `[flow_control]` 后，生产者按 local-time 秒批次公布 depth/trade heads，并等待消费者完成内部 frontier 后 ACK。`target_factor_ts_ns` 只诊断，不得要求所有低频 LID 的 FactorBoard 到达该秒。
+3. **严格快速回放使用独立 sidecar**:普通广播环不背压；启用 `[flow_control]` 后，生产者按 local-time 秒批次公布 depth/trade heads 和 `batch_publish_through_local_ns`，并等待消费者完成内部 frontier 后 ACK。该边界含 settle delay，只用于诊断，不是 exchange factor 时间，也不得要求所有低频 LID 的 FactorBoard 到达该边界。
 4. **错误分层 + 跳过分类(`core/error.hpp` + `core/skip.hpp`)**:可恢复的**逐行**错误由调用方 **按原因计数跳过、不断流**(`SkipStats` 分 `Malformed/BadTimestamp/BadField/UnknownSymbol/BadNumber/ScaleOverflow`,结束打分类汇总 + 未知符号去重 WARN);不可恢复的**启动期**错误(配置/建段)经 `Result<Error>` 上抛 main 转非零退出。`make_*_record` 返回 `expected<Record, SkipReason>` 把「为什么跳」从构建层带到归账层。新增逻辑沿用这条分界,别让坏行中断回放、也别让坏配置带病启动、别把跳过又折叠回单一计数。
 5. **shm attach 自校验**:`create=false` 连既有段时比对 magic/version/entry_size/capacity/schema_hash(`SchemaDrift` 容忍,其余拒启动)。`create=true` 走 `O_TRUNC` 清零重建(幂等)。
 6. **gconf 是唯一 SHM ABI 权威**:段布局和符号表只来自 git submodule。mdreplay 不复制 ABI；需要新字段时先在 gconf 定义并测试，再同步 gitlink。当前多档输出依赖 `depth_level_ring.h`。

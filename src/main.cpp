@@ -334,7 +334,7 @@ struct FlowControlHeads {
   std::optional<mdreplay::Tagged> pending = merger.next();
   if (!pending) return true;
   log_init_delay(config, mdreplay::replay_timestamp_ns(pending->rec));
-  std::int64_t target_local_ts_ns = mdreplay::ceil_factor_second_ns(
+  std::int64_t batch_local_second_ns = mdreplay::ceil_local_second_ns(
       mdreplay::replay_timestamp_ns(pending->rec));
   const std::int64_t settle_delay_ns =
       static_cast<std::int64_t>(flow.config.settle_delay_ms) * 1'000'000;
@@ -344,21 +344,20 @@ struct FlowControlHeads {
         heads.depth->load(std::memory_order_acquire);
     const std::uint64_t trade_start_head =
         heads.trade->load(std::memory_order_acquire);
-    const std::int64_t publish_through_ns =
-        target_local_ts_ns + settle_delay_ns;
-    std::int64_t diagnostic_factor_ts_ns = 0;
+    const std::int64_t batch_publish_through_local_ns =
+        batch_local_second_ns + settle_delay_ns;
     while (pending
            && mdreplay::replay_timestamp_ns(pending->rec)
-               <= publish_through_ns) {
+               <= batch_publish_through_local_ns) {
       if (!flow_batch_has_capacity(
               *pending, outputs, depth_start_head, trade_start_head)) {
         mdreplay::fail_replay_flow(
             flow, v2::ReplayFlowFatalCode::InputOrOutputFailure);
         spdlog::error(
             "flow_control: batch exceeds ring capacity before target can be acknowledged "
-            "target_local_ts_ns={} depth_start_head={} depth_head={} "
+            "batch_local_second_ns={} depth_start_head={} depth_head={} "
             "trade_start_head={} trade_head={}",
-            target_local_ts_ns,
+            batch_local_second_ns,
             depth_start_head,
             heads.depth->load(std::memory_order_acquire),
             trade_start_head,
@@ -373,9 +372,6 @@ struct FlowControlHeads {
                 : v2::ReplayFlowFatalCode::InputOrOutputFailure);
         return false;
       }
-      diagnostic_factor_ts_ns = std::max(
-          diagnostic_factor_ts_ns,
-          mdreplay::ceil_factor_second_ns(pending->rec.ts_ns));
       pending = merger.next();
     }
     const std::uint64_t depth_head =
@@ -386,11 +382,11 @@ struct FlowControlHeads {
             flow,
             depth_head,
             trade_head,
-            diagnostic_factor_ts_ns,
+            batch_publish_through_local_ns,
             mdreplay::g_stop_requested)) {
       return false;
     }
-    target_local_ts_ns += mdreplay::kFactorSecondNs;
+    batch_local_second_ns += mdreplay::kLocalSecondNs;
   }
   return !mdreplay::stop_requested();
 }

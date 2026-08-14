@@ -353,8 +353,8 @@ static void test_config() {
 static void test_replay_flow_control() {
   using namespace mdreplay;
   namespace v2 = gconf::shm::v2;
-  CHECK(ceil_factor_second_ns(1'000'000'000) == 1'000'000'000);
-  CHECK(ceil_factor_second_ns(1'000'000'001) == 2'000'000'000);
+  CHECK(ceil_local_second_ns(1'000'000'000) == 1'000'000'000);
+  CHECK(ceil_local_second_ns(1'000'000'001) == 2'000'000'000);
 
   v2::ReplayFlowControl control{};
   v2::seg_stamp<v2::ReplayFlowControl>(control, 1);
@@ -378,7 +378,8 @@ static void test_replay_flow_control() {
       runtime, 12, 34, 5'000'000'000, stop));
   CHECK(control.body.depth_head.load() == 12);
   CHECK(control.body.trade_head.load() == 34);
-  CHECK(control.body.target_factor_ts_ns.load() == 5'000'000'000);
+  CHECK(control.body.batch_publish_through_local_ns.load()
+        == 5'000'000'000);
   CHECK(control.body.ack_generation.load() == 1);
 
   v2::ReplayFlowControl timeout_control{};

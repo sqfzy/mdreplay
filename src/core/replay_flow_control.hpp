@@ -14,7 +14,7 @@
 
 namespace mdreplay {
 
-inline constexpr std::int64_t kFactorSecondNs = 1'000'000'000LL;
+inline constexpr std::int64_t kLocalSecondNs = 1'000'000'000LL;
 
 struct ReplayFlowRuntime {
   gconf::shm::v2::ReplayFlowControl* control{nullptr};
@@ -38,12 +38,12 @@ struct ReplayFlowRuntime {
   return nonce == 0 ? 1 : nonce;
 }
 
-[[nodiscard]] inline std::int64_t ceil_factor_second_ns(
+[[nodiscard]] inline std::int64_t ceil_local_second_ns(
     std::int64_t timestamp_ns) noexcept {
-  const std::int64_t remainder = timestamp_ns % kFactorSecondNs;
+  const std::int64_t remainder = timestamp_ns % kLocalSecondNs;
   return remainder == 0
       ? timestamp_ns
-      : timestamp_ns + (kFactorSecondNs - remainder);
+      : timestamp_ns + (kLocalSecondNs - remainder);
 }
 
 inline void initialize_replay_flow_runtime(
@@ -73,7 +73,7 @@ inline void fail_replay_flow(
 [[nodiscard]] inline bool wait_for_replay_ack(
     ReplayFlowRuntime& runtime,
     std::uint64_t generation,
-    std::int64_t target_factor_ts_ns,
+    std::int64_t batch_publish_through_local_ns,
     const std::atomic<bool>& stop_requested) {
   using clock = std::chrono::steady_clock;
   const auto started = clock::now();
@@ -82,11 +82,12 @@ inline void fail_replay_flow(
   while (!stop_requested.load(std::memory_order_relaxed)) {
     if (replay_flow_has_fatal(runtime)) {
       spdlog::error(
-          "flow_control: fatal={} generation={} target_factor_ts_ns={}",
+          "flow_control: fatal={} generation={} "
+          "batch_publish_through_local_ns={}",
           static_cast<std::uint32_t>(
               gconf::shm::v2::replay_fatal_code(*runtime.control)),
           generation,
-          target_factor_ts_ns);
+          batch_publish_through_local_ns);
       return false;
     }
     const std::uint64_t acknowledged =
@@ -98,10 +99,11 @@ inline void fail_replay_flow(
           runtime, gconf::shm::v2::ReplayFlowFatalCode::ConsumerTimeout);
       spdlog::error(
           "flow_control: consumer timeout generation={} ack_generation={} "
-          "target_factor_ts_ns={} timeout_ms={} consumer_heartbeat_ns={}",
+          "batch_publish_through_local_ns={} timeout_ms={} "
+          "consumer_heartbeat_ns={}",
           generation,
           acknowledged,
-          target_factor_ts_ns,
+          batch_publish_through_local_ns,
           runtime.config.consumer_timeout_ms,
           runtime.control->body.consumer_heartbeat_ns.load(
               std::memory_order_acquire));
@@ -120,7 +122,7 @@ inline void fail_replay_flow(
     ReplayFlowRuntime& runtime,
     std::uint64_t depth_head,
     std::uint64_t trade_head,
-    std::int64_t target_factor_ts_ns,
+    std::int64_t batch_publish_through_local_ns,
     const std::atomic<bool>& stop_requested) {
   const std::uint64_t generation = runtime.next_generation++;
   gconf::shm::v2::publish_replay_generation(
@@ -128,17 +130,18 @@ inline void fail_replay_flow(
       generation,
       depth_head,
       trade_head,
-      target_factor_ts_ns,
+      batch_publish_through_local_ns,
       flow_unix_time_ns());
   spdlog::debug(
-      "flow_control: published generation={} target_factor_ts_ns={} "
+      "flow_control: published generation={} "
+      "batch_publish_through_local_ns={} "
       "depth_head={} trade_head={}",
       generation,
-      target_factor_ts_ns,
+      batch_publish_through_local_ns,
       depth_head,
       trade_head);
   return wait_for_replay_ack(
-      runtime, generation, target_factor_ts_ns, stop_requested);
+      runtime, generation, batch_publish_through_local_ns, stop_requested);
 }
 
 }  // namespace mdreplay

@@ -113,12 +113,14 @@ progress_sec = 5
 
 ```text
 session_nonce, published_generation,
-depth_head, trade_head, target_factor_ts_ns,
+depth_head, trade_head, batch_publish_through_local_ns,
 ack_generation, producer_heartbeat_ns, consumer_heartbeat_ns, fatal_code
 ```
 
-`target_factor_ts_ns` 是本批已发布事件覆盖到的 exchange 秒，仅用于诊断。消费者不得等待所有
-FactorBoard LID 到达该时间后才 ACK；低频 LID 可能没有新事件。严格 ACK 条件是：
+`batch_publish_through_local_ns` 是本 generation 已发布到的精确 local-time 批次边界
+（包含 `settle_delay_ms`），仅用于诊断。它不是交易所因子时间，也不是消费者 ACK 的时间戳门槛。
+消费者不得等待所有 FactorBoard LID 到达该时间后才 ACK；低频 LID 可能没有新事件。严格 ACK
+条件是：
 
 1. acquire 读取新的 `published_generation`，再读取同批 `depth_head/trade_head`；
 2. 两个上游 ring 均 drain 到公布 head，且 `lapped=0`；
