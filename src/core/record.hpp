@@ -15,15 +15,15 @@ namespace mdreplay {
 
 enum class Kind : std::uint8_t { Book, Trade };
 
-// book 最大档数。shm DepthBoard 段按此定长(POD 段须编译期定长)。
-// 受支持档数 {1,5,10,15,20,25}(见 record_build.hpp::book_depth_of),最大 25 即本常量。
-inline constexpr std::size_t kMaxDepth = 25;
+// book 最大档数与当前 gconf DepthBoard ABI 一致。
+inline constexpr std::size_t kMaxDepth = 20;
 
 struct Record {
-  std::int64_t  ts_ns{0};            // epoch 纳秒(= gconf exch_ns)
+  std::int64_t  ts_ns{0};            // 交易所时间戳，写入 gconf exch_ns
+  std::int64_t  local_ns{0};         // 原始 SHM/本地接收时间，回放排序与 pacing 使用
   std::uint64_t update_id{0};        // 交易所盘口更新序号(book 段 BookTickBoard 需真值;trade 不用)
   std::uint64_t trade_id{0};         // 交易所成交 ID(trade 用:OKX tradeId / BN t;book 不用)
-  std::uint16_t gid{0};              // gconf 符号 id(book 用作 LID 索引 slot、trade 用作 GID)
+  std::uint16_t gid{0};              // 内部兼容字段名；语义始终是 Binance Futures LID
   Kind          kind{Kind::Book};
   std::uint8_t  price_scale{0};      // 价定点指数(数据天然精度,全档共用)
   std::uint8_t  qty_scale{0};        // 量定点指数(全档共用)
@@ -36,5 +36,10 @@ struct Record {
   std::uint8_t  side{0};             // 0 = buy / 1 = sell
   std::uint32_t px{0}, qty{0};
 };
+
+[[nodiscard]] inline std::int64_t replay_timestamp_ns(
+    const Record& record) noexcept {
+  return record.local_ns > 0 ? record.local_ns : record.ts_ns;
+}
 
 }  // namespace mdreplay

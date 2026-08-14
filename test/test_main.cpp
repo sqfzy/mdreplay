@@ -15,7 +15,7 @@
 #include <vector>
 
 #include <gconf/shm/v2/booktick_board.h>
-#include <gconf/shm/v2/trade.h>
+#include <gconf/shm/v2/trade_board.h>
 
 #include "core/clock.hpp"
 #include "core/config.hpp"
@@ -166,6 +166,30 @@ static void test_merge() {
     while (auto r = m.next()) out.push_back(r->rec.ts_ns);
     CHECK((out == std::vector<std::int64_t>{100, 101, 102, 103, 105, 106}));
   }
+  // local_ns 存在时按原始到达顺序归并，交易所时间只作为 SHM payload。
+  {
+    auto left = std::make_unique<VectorSource>();
+    Record first;
+    first.ts_ns = 200;
+    first.local_ns = 1'000;
+    left->rows.push_back(first);
+    auto right = std::make_unique<VectorSource>();
+    Record second;
+    second.ts_ns = 100;
+    second.local_ns = 2'000;
+    right->rows.push_back(second);
+    std::vector<std::unique_ptr<Source>> sources;
+    sources.push_back(std::move(left));
+    sources.push_back(std::move(right));
+    Merger merger(
+        std::move(sources), all_unit0(2), one_window(kNoStart, kNoEnd)
+    );
+    std::vector<std::int64_t> exchange_times;
+    while (auto row = merger.next()) {
+      exchange_times.push_back(row->rec.ts_ns);
+    }
+    CHECK((exchange_times == std::vector<std::int64_t>{200, 100}));
+  }
   // 同 ts → 源序 tiebreak(src0 先于 src1)
   {
     std::vector<std::unique_ptr<Source>> s;
@@ -282,17 +306,19 @@ static void test_e2e() {
 
   // book sink → BookTickBoard 读回(含 update_id 真值、symbol_lid)
   {
-    auto     board = std::make_unique<v2::BookTickBoard>();
+    auto     board = std::make_unique<ReplayBookTickBoard>();
     BookSink sink(board.get());
     Record   r;
-    r.kind = Kind::Book; r.ts_ns = 1000; r.update_id = 555; r.gid = 19;  // SOLUSDT lid
+    r.kind = Kind::Book; r.ts_ns = 1000; r.local_ns = 1100;
+    r.update_id = 555; r.gid = 19;  // SOLUSDT lid
     r.price_scale = 2; r.qty_scale = 2;
     r.bid_px[0] = 6884; r.bid_qty[0] = 190667; r.ask_px[0] = 6885; r.ask_qty[0] = 126072;
     CHECK(sink.write(r).has_value());
     v2::BookTickBoardSlot out;
     CHECK(board->slot[19].read(out));
     CHECK(out.exch_ns == 1000 && out.update_id == 555 && out.bid_px == 6884 && out.ask_px == 6885 &&
-          out.symbol_lid == 19 && out.price_scale == 2);
+          out.symbol_lid == 19 && out.price_scale == 2
+          && out.shm_T_ns_frac == 100);
     // claim_if_newer:更旧的 update_id 不覆盖
     Record stale = r; stale.update_id = 100; stale.bid_px[0] = 9999;
     CHECK(sink.write(stale).has_value());
@@ -302,9 +328,14 @@ static void test_e2e() {
   // trade sink → Ring drain
   {
     auto      ring = std::make_unique<v2::TradeRing>();
+    v2::seg_init(ring->hdr, v2::SegSpec<v2::TradeRing>::kind,
+                 v2::SegSpec<v2::TradeRing>::entry_size,
+                 v2::SegSpec<v2::TradeRing>::capacity,
+                 v2::SegSpec<v2::TradeRing>::schema_hash, 0);
     TradeSink sink(ring.get());
     Record    r;
-    r.kind = Kind::Trade; r.ts_ns = 2000; r.gid = 19; r.side = 1;
+    r.kind = Kind::Trade; r.ts_ns = 2000; r.local_ns = 2200;
+    r.gid = 19; r.side = 1; r.trade_id = 987;
     r.price_scale = 2; r.qty_scale = 2; r.px = 6884; r.qty = 2902;
     CHECK(sink.write(r).has_value());
     std::uint64_t tail = 0;
@@ -312,8 +343,20 @@ static void test_e2e() {
     std::int64_t  ts = 0;
     std::uint32_t px = 0;
     std::uint8_t  side = 9;
-    ring->drain(tail, [&](const v2::TradePayload& p) { ++n; ts = p.exch_ns; px = p.px; side = p.side; });
+    std::uint16_t lid = 0;
+    std::uint32_t shm_fraction = 0;
+    std::uint64_t update_id = 0;
+    ring->drain(tail, [&](const v2::TradePayload& p) {
+      ++n;
+      ts = p.exch_ns;
+      px = p.px;
+      side = p.is_buy_maker;
+      lid = p.symbol_lid;
+      shm_fraction = p.shm_t_ns_frac;
+      update_id = p.update_id;
+    });
     CHECK(n == 1 && ts == 2000 && px == 6884 && side == 1);
+    CHECK(lid == 19 && shm_fraction == 200 && update_id == 987);
   }
   // csv 解析(临时文件):编码正确 + 未知符号跳过
   {
@@ -322,15 +365,16 @@ static void test_e2e() {
     fs::create_directories(dir);
     {
       std::ofstream o(dir + "/x_SOLUSDT.book.csv");
-      o << "ts,symbol,update_id,bid_px,bid_qty,ask_px,ask_qty\n";
-      o << "1000,SOLUSDT,555,68.84,1906.67,68.85,1260.72\n";
-      o << "2000,BADSYM,556,1,2,3,4\n";  // 未知符号 → 跳
+      o << "ts,symbol,update_id,bid_px,bid_qty,ask_px,ask_qty,local_ns\n";
+      o << "1000,SOL,555,68.84,1906.67,68.85,1260.72,1100\n";
+      o << "2000,BADSYM,556,1,2,3,4,2100\n";  // 未知符号 → 跳
     }
     SkipStats   skips;
     const auto  src = load_csv_source(dir + "/x_SOLUSDT.book.csv", Kind::Book, skips);
     CHECK(src.has_value());
     const Record* r = (*src)->peek();
-    CHECK(r && r->ts_ns == 1000 && r->gid == 19 && r->update_id == 555 && r->price_scale == 2 && r->depth == 1);
+    CHECK(r && r->ts_ns == 1000 && r->local_ns == 1100 && r->gid == 19
+          && r->update_id == 555 && r->price_scale == 2 && r->depth == 1);
     CHECK(r->bid_px[0] == 6884 && r->ask_px[0] == 6885 && r->bid_qty[0] == 190667 && r->ask_qty[0] == 126072);
     if (src.has_value()) drain(**src);  // 消费余下 → BADSYM 计入 skip
     CHECK(skips.total() == 1 && skips.count(SkipReason::UnknownSymbol) == 1);  // BADSYM 分类正确
@@ -400,7 +444,7 @@ static void test_skip_reasons() {
 }
 
 // 五档:depth=5 解析全 5 档、csv 往返无损(输出端 depth>1 走 DepthBoard,见 test_depth_board);
-// 档数只认 {1,5,10,15,20,25}——残缺档(只到 _2)须 BookDepthUnsupported 失败(不截断)。
+// 档数只认 {1,5,10,15,20}——残缺档(只到 _2)须 BookDepthUnsupported 失败(不截断)。
 static void test_book_depth5() {
   using namespace mdreplay;
   namespace fs = std::filesystem;
@@ -542,7 +586,7 @@ static void test_book_l0_to_shm() {
   for (std::size_t k = 0; k < 5; ++k) {
     r.bid_px[k] = 6884 - k; r.bid_qty[k] = 10 + k; r.ask_px[k] = 6885 + k; r.ask_qty[k] = 20 + k;
   }
-  auto     board = std::make_unique<v2::BookTickBoard>();
+    auto     board = std::make_unique<ReplayBookTickBoard>();
   BookSink sink(board.get());
   CHECK(sink.write(r).has_value());
   v2::BookTickBoardSlot out;
@@ -559,7 +603,7 @@ static void test_json_depth5() {
   {
     const std::string p = dir + "/mix.book.json";
     { std::ofstream o(p);
-      o << R"({"ts":1,"symbol":"SOLUSDT","update_id":11,"bid_px":"1","bid_qty":"1","ask_px":"1","ask_qty":"1",)"
+      o << R"({"ts":1,"local_ns":101,"symbol":"SOLUSDT","update_id":11,"bid_px":"1","bid_qty":"1","ask_px":"1","ask_qty":"1",)"
            R"("bid_px_1":"1","bid_qty_1":"1","ask_px_1":"1","ask_qty_1":"1",)"
            R"("bid_px_2":"1","bid_qty_2":"1","ask_px_2":"1","ask_qty_2":"1",)"
            R"("bid_px_3":"1","bid_qty_3":"1","ask_px_3":"1","ask_qty_3":"1",)"
@@ -569,10 +613,25 @@ static void test_json_depth5() {
     const auto src = load_json_source(p, Kind::Book, sk);
     CHECK(src.has_value() && sk.total() == 0);
     const Record* r0 = src.has_value() ? (*src)->peek() : nullptr;
-    CHECK(r0 && r0->ts_ns == 1 && r0->depth == 5 && r0->update_id == 11);  // 数字型
+    CHECK(r0 && r0->ts_ns == 1 && r0->local_ns == 101
+          && r0->depth == 5 && r0->update_id == 11);  // 数字型
     if (src.has_value()) (*src)->advance();
     const Record* r1 = src.has_value() ? (*src)->peek() : nullptr;
     CHECK(r1 && r1->ts_ns == 2 && r1->depth == 1 && r1->update_id == 12);  // 字符串型 "12" → 12
+  }
+  {
+    const std::string path = dir + "/trade.trade.json";
+    {
+      std::ofstream output(path);
+      output << R"({"ts":10,"local_ns":25,"symbol":"SOL","side":1,"px":"68.85","qty":"0.125","trade_id":"987"})"
+             << '\n';
+    }
+    SkipStats skips;
+    const auto source = load_json_source(path, Kind::Trade, skips);
+    CHECK(source.has_value() && skips.total() == 0);
+    const Record* record = source.has_value() ? (*source)->peek() : nullptr;
+    CHECK(record && record->ts_ns == 10 && record->local_ns == 25
+          && record->gid == 19 && record->side == 1 && record->trade_id == 987);
   }
   fs::remove_all(dir);
 }
@@ -608,7 +667,7 @@ static void test_overflow_and_badvalue() {
   fs::remove_all(dir);
 }
 
-// book_depth_of:档数判定唯一真相源,纯逻辑穷举({1,5,10,15,20,25} 受支持 / 残缺 / 中缺 / 越界)。
+// book_depth_of:档数判定唯一真相源,纯逻辑穷举({1,5,10,15,20} 受支持 / 残缺 / 中缺 / 越界)。
 static void test_book_depth_of() {
   using namespace mdreplay;
   const auto upto = [](std::size_t hi) { return [hi](std::size_t k) { return k >= 1 && k <= hi; }; };
@@ -618,11 +677,10 @@ static void test_book_depth_of() {
   CHECK(book_depth_of(upto(9))  == std::optional<std::size_t>{10});   // _1.._9 → 10
   CHECK(book_depth_of(upto(14)) == std::optional<std::size_t>{15});   // _1.._14 → 15
   CHECK(book_depth_of(upto(19)) == std::optional<std::size_t>{20});   // _1.._19 → 20
-  CHECK(book_depth_of(upto(24)) == std::optional<std::size_t>{25});   // _1.._24 → 25(= kMaxDepth)
   // 不受支持/畸形:全拒(不截断)
   CHECK(!book_depth_of(upto(2)).has_value());   // 6 档?实为 depth=3 ∉ 集 → 拒(残缺到_2)
   CHECK(!book_depth_of(upto(5)).has_value());   // depth=6 ∉ 集
-  CHECK(!book_depth_of(upto(25)).has_value());  // depth=26 > kMaxDepth → 拒
+  CHECK(!book_depth_of(upto(24)).has_value());  // depth=25 > kMaxDepth → 拒
   CHECK(!book_depth_of([](std::size_t k) { return k == 1 || k == 3 || k == 4; }).has_value());  // 中缺_2
   CHECK(!book_depth_of([](std::size_t k) { return k == 1 || k >= 5; }).has_value());            // 跳档(_2.._4 缺)
 }
@@ -632,23 +690,25 @@ static void test_depth_board() {
   using namespace mdreplay;
   namespace v2 = gconf::shm::v2;   // DepthBoard 已迁进 gconf
   Record r;
-  r.kind = Kind::Book; r.ts_ns = 7000; r.update_id = 100; r.gid = 19;
+  r.kind = Kind::Book; r.ts_ns = 7000; r.local_ns = 7100;
+  r.update_id = 100; r.gid = 19;
   r.price_scale = 2; r.qty_scale = 0; r.depth = 10;
   for (std::size_t k = 0; k < 10; ++k) {  // 10 档:bid 递减、ask 递增,量各异
     r.bid_px[k] = 6884 - k; r.bid_qty[k] = 10 + k; r.ask_px[k] = 6885 + k; r.ask_qty[k] = 20 + k;
   }
-  auto      board = std::make_unique<v2::DepthBoard>();
+  auto      board = std::make_unique<ReplayDepthBoard>();
   DepthSink sink(board.get());
   CHECK(sink.write(r).has_value());
 
   v2::DepthBoardSlot out;
   CHECK(board->slot[19].read(out));
-  CHECK(out.exch_ns == 7000 && out.update_id == 100 && out.symbol_lid == 19 && out.depth == 10);
+  CHECK(out.exch_ns == 7000 && out.local_ns == 7100
+        && out.update_id == 100 && out.symbol_lid == 19 && out.depth == 10);
   CHECK(out.price_scale == 2 && out.qty_scale == 0);
   CHECK(out.bid_px[0] == 6884 && out.ask_px[0] == 6885);  // L0
   CHECK(out.bid_px[9] == 6875 && out.ask_px[9] == 6894);  // 第 10 档
   CHECK(out.bid_qty[9] == 19 && out.ask_qty[9] == 29);
-  CHECK(out.bid_px[10] == 0 && out.bid_px[24] == 0);      // depth 之外恒 0(定长尾档)
+  CHECK(out.bid_px[10] == 0 && out.bid_px[19] == 0);      // depth 之外恒 0(定长尾档)
 
   // claim_if_newer:陈旧 update_id(≤已记录)不覆盖,deduped 计数,段保留旧值
   Record stale = r; stale.update_id = 99; stale.bid_px[0] = 9999;
@@ -656,10 +716,10 @@ static void test_depth_board() {
   CHECK(sink.deduped() == 1);
   CHECK(board->slot[19].read(out) && out.update_id == 100 && out.bid_px[0] == 6884);  // 未被陈旧覆盖
 
-  // 满档 depth=25(kMaxDepth):全 25 档写入、逐档读回(更高 update_id 赢、覆盖旧值)
+  // 满档 depth=20(kMaxDepth):全 20 档写入、逐档读回(更高 update_id 赢、覆盖旧值)
   Record full;
   full.kind = Kind::Book; full.ts_ns = 8000; full.update_id = 200; full.gid = 19;
-  full.price_scale = 2; full.qty_scale = 0; full.depth = v2::kMaxDepth;  // 25
+  full.price_scale = 2; full.qty_scale = 0; full.depth = v2::kMaxDepth;
   for (std::size_t k = 0; k < v2::kMaxDepth; ++k) {
     full.bid_px[k] = 6885 - k; full.bid_qty[k] = 15 + k; full.ask_px[k] = 6886 + k; full.ask_qty[k] = 25 + k;
   }
@@ -667,8 +727,8 @@ static void test_depth_board() {
   CHECK(board->slot[19].read(out));
   CHECK(out.update_id == 200 && out.depth == v2::kMaxDepth);
   CHECK(out.bid_px[0]  == 6885 && out.ask_px[0]  == 6886);  // L0
-  CHECK(out.bid_px[24] == 6861 && out.ask_px[24] == 6910);  // L24(末档):6885-24 / 6886+24
-  CHECK(out.bid_qty[24] == 39 && out.ask_qty[24] == 49);    // 量末档:15+24 / 25+24
+  CHECK(out.bid_px[19] == 6866 && out.ask_px[19] == 6905);
+  CHECK(out.bid_qty[19] == 34 && out.ask_qty[19] == 44);
 }
 
 // 退化文件:只有表头 → 载入成功但空源(不崩);真空文件(无表头)→ CsvSchema。

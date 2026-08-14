@@ -20,7 +20,7 @@ public:
 
   void on_event(const Record& r) {
     if (r.kind == Kind::Book) ++book_; else ++trade_;
-    last_ts_ = r.ts_ns;
+    last_ts_ = replay_timestamp_ns(r);
     if (interval_ > 0) {
       const auto now = clock::now();
       if (now - last_ >= std::chrono::seconds(interval_)) {

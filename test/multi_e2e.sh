@@ -2,10 +2,11 @@
 # multi_e2e.sh —— 端到端集成测试:单进程多路同步回放(一个 config 两个 [[replays]])。
 # book + trade 两路在**一个进程、一条全局时钟**下回放,各写各段(book→BookTickBoard、trade→TradeRing);
 # 另一进程同时读回两个段核对 —— 证明「单进程多路 + 全局归并按 unit 路由 + 各自契约」整条链路。退出码 0=通过。
-set -uo pipefail
+set -euo pipefail
 
 readonly DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # 脚本在 test/,工程根在上一级
-readonly BIN="$DIR/build/linux/x86_64/release/mdreplay"
+readonly ARCH="$([ "$(uname -m)" = aarch64 ] && echo arm64 || uname -m)"
+readonly BIN="$DIR/build/linux/$ARCH/release/mdreplay"
 readonly SEG_BK="/shm_multi_book"
 readonly SEG_TR="/shm_multi_trade"
 readonly TMP="$(mktemp -d)"
@@ -17,15 +18,15 @@ die() { echo "multi_e2e: $*" >&2; exit 1; }
 # ── 拟真两路数据:SOLUSDT 的 book(BBO)与 trade,ts 交错(验全局归并把两路并成一条流)──────────
 mkdir -p "$TMP/data"
 cat > "$TMP/data/okx_SOLUSDT.book.csv" <<'CSV'
-ts,symbol,update_id,bid_px,bid_qty,ask_px,ask_qty
-1782204109501000000,SOLUSDT,100,68.84,10,68.85,20
-1782204109601000000,SOLUSDT,101,68.85,15,68.86,25
+ts,symbol,update_id,bid_px,bid_qty,ask_px,ask_qty,local_ns
+1782204109501000000,SOLUSDT,100,68.84,10,68.85,20,1782204109501100000
+1782204109601000000,SOLUSDT,101,68.85,15,68.86,25,1782204109601100000
 CSV
 cat > "$TMP/data/okx_SOLUSDT.trade.csv" <<'CSV'
-ts,symbol,side,px,qty
-1782204109551000000,SOLUSDT,0,68.84,2.5
-1782204109651000000,SOLUSDT,1,68.86,1.5
-1782204109751000000,SOLUSDT,0,68.91,3
+ts,symbol,side,px,qty,trade_id,local_ns
+1782204109551000000,SOLUSDT,0,68.84,2.5,501,1782204109551200000
+1782204109651000000,SOLUSDT,1,68.86,1.5,502,1782204109651200000
+1782204109751000000,SOLUSDT,0,68.91,3,503,1782204109751200000
 CSV
 
 # ── 一个 config 两路:book→BookTickBoard、trade→TradeRing;共享 realtime=0 一条时钟 ───────────
@@ -45,7 +46,7 @@ echo "[1/3] mdreplay 单进程两路 → $SEG_BK + $SEG_TR"
 "$BIN" --config "$TMP/config.toml" 2>&1 | grep -E 'replay#|done' \
   || die "mdreplay 回放失败"
 
-# ── 编译独立消费者,同时按 v1.2.2 契约读回两个段 ───────────────────────────────────────────
+# ── 编译独立消费者,同时按当前模板 board / TradeRing 契约读回两个段 ──────────────────────
 echo "[2/3] 编译消费者(独立读 book 段 + trade 段)"
 cat > "$TMP/reader.cpp" <<'CPP'
 #include <cstdint>
@@ -53,9 +54,11 @@ cat > "$TMP/reader.cpp" <<'CPP'
 #include <vector>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <gconf/exchange/binance/bn_fu_lid.h>
 #include <gconf/shm/v2/booktick_board.h>
-#include <gconf/shm/v2/trade.h>
+#include <gconf/shm/v2/trade_board.h>
 namespace v2 = gconf::shm::v2;
+using BookBoard = v2::BookTickBoard<gconf::sym::bnFu::N_LIDS>;
 template <class T> static T* map_ro(const char* name) {
   int fd = ::shm_open(name, O_RDONLY, 0);
   if (fd < 0) { std::perror("shm_open"); return nullptr; }
@@ -63,7 +66,7 @@ template <class T> static T* map_ro(const char* name) {
   return p == MAP_FAILED ? nullptr : p;
 }
 int main(int argc, char** argv) {
-  auto* board = map_ro<v2::BookTickBoard>(argv[1]);
+  auto* board = map_ro<BookBoard>(argv[1]);
   auto* ring  = map_ro<v2::TradeRing>(argv[2]);
   if (!board || !ring) return 2;
   int rc = 0;
@@ -85,8 +88,11 @@ int main(int argc, char** argv) {
   if (lapped || got.size() != 3) { std::printf("    \xe2\x9d\x8c trade 条数不符\n"); return 1; }
   for (std::size_t i = 0; i < 3; ++i) {
     const auto& g = got[i]; const auto& e = kExp[i];
-    bool tok = g.exch_ns == e.ns && g.px == e.px && g.side == e.side && g.global_symbol_id == 19;
-    std::printf("    trade[%zu] ns=%ld px=%u side=%u %s\n", i, (long)g.exch_ns, g.px, g.side, tok ? "ok" : "\xe2\x9d\x8c");
+    bool tok = g.exch_ns == e.ns && g.px == e.px && g.is_buy_maker == e.side
+               && g.symbol_lid == 19 && g.update_id == 501 + i;
+    std::printf("    trade[%zu] ns=%ld px=%u maker=%u id=%lu %s\n", i,
+                (long)g.exch_ns, g.px, g.is_buy_maker, (unsigned long)g.update_id,
+                tok ? "ok" : "\xe2\x9d\x8c");
     if (!tok) rc = 1;
   }
   return rc;

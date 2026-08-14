@@ -12,7 +12,7 @@ add_includedirs("gconf/include", "src")
 --   文件数涨;手写 ifstream 逐行读峰值 O(1 行),多天连续回放不 OOM(见 README 内存说明)。
 --   数值仍走 fixed.hpp 定点,不碰 double,保 bit-exact。
 
-add_requires("spdlog", {system = true})  -- 系统 pkg-config(同 cpp 工程约定)
+add_requires("spdlog")                    -- xmake 管理，clean 验证机不依赖系统包
 add_requires("toml++")                    -- header-only,xmake 包管理拉取
 add_requires("nlohmann_json")             -- header-only,json 输入/输出
 

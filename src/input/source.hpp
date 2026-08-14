@@ -1,7 +1,7 @@
 #pragma once
 // source.hpp — 单个输入源的有序游标接口。merge 通过 peek/advance 做 N 路归并,与格式无关。
 //
-// 契约:同一 Source 产出的 Record 必须按 ts_ns 非降序(单文件天然有序);peek() 返回当前头,
+// 契约:同一 Source 按 replay_timestamp_ns 非降序；有 local_ns 时保持原始到达顺序。
 // nullptr = 耗尽。各格式的**流式**实现(csv.hpp::StreamingCsvSource / json.hpp::StreamingJsonSource)
 // 在 advance() 时才惰性解析下一行——核心只认本接口,只缓冲 1 条,峰值内存 O(文件数)。
 

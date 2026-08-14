@@ -2,10 +2,11 @@
 # repro_e2e.sh —— 端到端守门:可复现(铁律 1)。同一输入、realtime=0 跑两遍,shm 段产物**逐字节一致**。
 # 覆盖多路(book + trade 两个 [[replays]]),把「改完务必重跑两遍对比字节」这条人工纪律自动化。
 # reshape 引入 unit-major 拼接 + 按 unit 路由后这条更易被破坏,故专设此守门。退出码 0=通过。
-set -uo pipefail
+set -euo pipefail
 
 readonly DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # 脚本在 test/,工程根在上一级
-readonly BIN="$DIR/build/linux/x86_64/release/mdreplay"
+readonly ARCH="$([ "$(uname -m)" = aarch64 ] && echo arm64 || uname -m)"
+readonly BIN="$DIR/build/linux/$ARCH/release/mdreplay"
 readonly SEG_BK="/shm_repro_book"
 readonly SEG_TR="/shm_repro_trade"
 readonly TMP="$(mktemp -d)"

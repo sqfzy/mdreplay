@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# trade_e2e.sh —— 端到端集成测试:拟真 trade 数据 → mdreplay → gconf v1.2.2 TradeRing(广播环)
-# → 另一进程 drain 读回,逐条逐字段核对(含 exch_ns、定点价量+scale、GID、side、派发顺序==归并序)。
+# trade_e2e.sh —— 拟真 trade 数据 → mdreplay → 当前 gconf TradeRing(8192)。
 #
 # booktick_e2e.sh / depth_e2e.sh 验 book 段;本脚本验 trade 走的广播环 TradeRing ——
 # 「mdreplay 二进制写出的成交环真能被独立消费者按 gconf v2 TradeRing 契约 drain 读懂、且无损有序」。
-# 退出码 0=通过。fixture 条数 << 环容量(4096),realtime=0 全速灌也不绕圈(铁律 3)。
-set -uo pipefail
+# 退出码 0=通过。fixture 条数 << 环容量 8192，realtime=0 全速灌也不绕圈。
+set -euo pipefail
 
 readonly DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # 脚本在 test/,工程根在上一级
-readonly BIN="$DIR/build/linux/x86_64/release/mdreplay"
+readonly ARCH="$([ "$(uname -m)" = aarch64 ] && echo arm64 || uname -m)"
+readonly BIN="$DIR/build/linux/$ARCH/release/mdreplay"
 readonly SEG="/shm_trade_e2e"
 readonly TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"; rm -f "/dev/shm${SEG}"' EXIT
@@ -20,13 +20,13 @@ die() { echo "trade_e2e: $*" >&2; exit 1; }
 # 定点口径:scale = 去尾零后的小数位(fixed.hpp::decimals_of),trade 价/量各自单值成组。
 mkdir -p "$TMP/data"
 cat > "$TMP/data/okx_MIX.trade.csv" <<'CSV'
-ts,symbol,side,px,qty
-1782204109501000000,SOLUSDT,0,68.84,2.5
-1782204109502000000,BNBUSDT,1,600.1,10
-1782204109503000000,SOLUSDT,1,68.85,0.125
-1782204109504000000,BNBUSDT,0,600.25,3
-1782204109505000000,SOLUSDT,0,68.8,100
-1782204109506000000,BNBUSDT,1,599.99,0.001
+ts,symbol,side,px,qty,trade_id,local_ns
+1782204109502000000,SOLUSDT,0,68.84,2.5,1001,1782204109510000000
+1782204109501000000,BNBUSDT,1,600.1,10,1002,1782204109520000000
+1782204109503000000,SOLUSDT,1,68.85,0.125,1003,1782204109530000000
+1782204109504000000,BNBUSDT,0,600.25,3,1004,1782204109540000000
+1782204109505000000,SOLUSDT,0,68.8,100,1005,1782204109550000000
+1782204109506000000,BNBUSDT,1,599.99,0.001,1006,1782204109560000000
 CSV
 
 # ── 跑 mdreplay：trade → TradeRing 广播环 ─────────────────────────────────────────────────
@@ -50,18 +50,26 @@ cat > "$TMP/reader.cpp" <<'CPP'
 #include <vector>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <gconf/shm/v2/trade.h>
+#include <gconf/shm/v2/trade_board.h>
 namespace v2 = gconf::shm::v2;
+static_assert(v2::TRADE_RING_CAP == 8192);
 
-// 期望(顺序 = ts 升序 = 归并序):exch_ns, px@scale, qty@scale, gid, side
-struct Exp { std::int64_t ns; std::uint32_t px, qty; std::uint16_t gid; std::uint8_t pscale, qscale, side; };
+// 顺序由 local_ns 决定；exchange ns 仅作为 payload，前两条故意逆序。
+struct Exp {
+  std::int64_t ns;
+  std::uint32_t px, qty;
+  std::uint16_t lid;
+  std::uint8_t pscale, qscale, maker;
+  std::uint32_t shm_frac;
+  std::uint64_t update_id;
+};
 static const Exp kExp[] = {
-  {1782204109501000000, 6884,  25,  19, 2, 1, 0},  // SOLUSDT(gid19) buy  68.84/2.5
-  {1782204109502000000, 6001,  10,   7, 1, 0, 1},  // BNBUSDT(gid7)  sell 600.1/10
-  {1782204109503000000, 6885, 125,  19, 2, 3, 1},  // SOLUSDT sell 68.85/0.125
-  {1782204109504000000,60025,   3,   7, 2, 0, 0},  // BNBUSDT buy  600.25/3
-  {1782204109505000000,  688, 100,  19, 1, 0, 0},  // SOLUSDT buy  68.8/100
-  {1782204109506000000,59999,   1,   7, 2, 3, 1},  // BNBUSDT sell 599.99/0.001
+  {1782204109502000000, 6884,  25, 19, 2, 1, 0,  8000000, 1001},
+  {1782204109501000000, 6001,  10,  7, 1, 0, 1, 19000000, 1002},
+  {1782204109503000000, 6885, 125, 19, 2, 3, 1, 27000000, 1003},
+  {1782204109504000000,60025,   3,  7, 2, 0, 0, 36000000, 1004},
+  {1782204109505000000,  688, 100, 19, 1, 0, 0, 45000000, 1005},
+  {1782204109506000000,59999,   1,  7, 2, 3, 1, 54000000, 1006},
 };
 static constexpr std::size_t kN = sizeof(kExp) / sizeof(kExp[0]);
 
@@ -71,6 +79,10 @@ int main(int argc, char** argv) {
   auto* ring = reinterpret_cast<v2::TradeRing*>(
       ::mmap(nullptr, sizeof(v2::TradeRing), PROT_READ, MAP_SHARED, fd, 0));
   if (ring == MAP_FAILED) { std::perror("mmap"); return 2; }
+  if (v2::seg_check(ring->hdr, v2::SegSpec<v2::TradeRing>::kind,
+                    v2::SegSpec<v2::TradeRing>::entry_size,
+                    v2::SegSpec<v2::TradeRing>::capacity,
+                    v2::SegSpec<v2::TradeRing>::schema_hash) != v2::SegError::Ok) return 1;
 
   std::vector<v2::TradePayload> got;
   std::uint64_t tail = 0;
@@ -84,11 +96,13 @@ int main(int argc, char** argv) {
   for (std::size_t i = 0; i < kN; ++i) {
     const auto& g = got[i]; const auto& e = kExp[i];
     bool ok = g.exch_ns == e.ns && g.px == e.px && g.qty == e.qty &&
-              g.global_symbol_id == e.gid && g.side == e.side &&
-              g.price_scale == e.pscale && g.qty_scale == e.qscale;
-    std::printf("  [%zu] ns=%ld px=%u@%u qty=%u@%u gid=%u side=%u  %s\n", i,
+              g.symbol_lid == e.lid && g.is_buy_maker == e.maker &&
+              g.price_scale == e.pscale && g.qty_scale == e.qscale &&
+              g.shm_t_ns_frac == e.shm_frac && g.update_id == e.update_id;
+    std::printf("  [%zu] ns=%ld px=%u@%u qty=%u@%u lid=%u maker=%u id=%lu %s\n", i,
                 (long)g.exch_ns, g.px, g.price_scale, g.qty, g.qty_scale,
-                g.global_symbol_id, g.side, ok ? "ok" : "\xe2\x9d\x8c MISMATCH");
+                g.symbol_lid, g.is_buy_maker, (unsigned long)g.update_id,
+                ok ? "ok" : "\xe2\x9d\x8c MISMATCH");
     if (!ok) rc = 1;
   }
   return rc;
@@ -98,7 +112,7 @@ g++ -std=c++23 -O2 -I"$DIR/gconf/include" "$TMP/reader.cpp" -o "$TMP/reader" -lr
 
 echo "[3/3] 跨进程 drain 读回 + 逐条核对"
 if "$TMP/reader" "$SEG"; then
-  echo "✅ TradeRing 端到端一致(逐条 exch_ns + 定点价量&scale + GID + side + 派发顺序==归并序 全对)"
+  echo "✅ TradeRing(8192) 的 local 排序、exch_ns、LID、maker、ID、延迟 fraction 全部一致"
 else
   die "❌ 读回核对不一致"
 fi

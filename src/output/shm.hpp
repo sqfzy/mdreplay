@@ -1,14 +1,16 @@
 #pragma once
 // shm.hpp — 输出去向之一:gconf v2 共享内存段。
 //   ShmSegment  POSIX shm_open/ftruncate/mmap 的 RAII 封装 + 建段写头 / 连段自校验。
-//   BookSink    Book Record → Board.slot[gid].write(BBO, latest-wins;单写直接写)。
+//   BookSink    Book Record → Board.slot[lid].write(BBO, latest-wins;单写直接写)。
 //   TradeSink   Trade Record → TradeRing.publish(无损广播,fetch_add + seqlock)。
 //
 // create=true:O_TRUNC 清零重建(幂等可复现)→ seg_init 写段头(zeroed 内存即各段初始态)。
 // create=false:attach → seg_check;BadMagic/BadVersion/AbiMismatch → SegMismatch,SchemaDrift 容忍。
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -19,17 +21,38 @@
 #include <spdlog/spdlog.h>
 
 #include <gconf/shm/v2/booktick_board.h>
+#include <gconf/shm/v2/depth_level_board.h>
 #include <gconf/shm/v2/seg_header.h>
-#include <gconf/shm/v2/trade.h>  // gconf market taker-trade 段(TradeRing);gconf submodule feat/market-trade-seg
+#include <gconf/shm/v2/trade_board.h>
+#include <gconf/exchange/binance/bn_fu_lid.h>
 
 #include "core/error.hpp"
 #include "core/record.hpp"
-#include <gconf/shm/v2/depth_board.h>  // gconf 多档段 DepthBoard(depth>1 走它)
 static_assert(mdreplay::kMaxDepth == gconf::shm::v2::kMaxDepth,
               "Record 档数上限须与 gconf DepthBoard 段一致(DepthSink 按 Record.data() 全档拷进段)");
+static_assert(gconf::sym::bnFu::N_LIDS == 27);
+static_assert(gconf::shm::v2::TRADE_RING_CAP == 8192);
+static_assert(sizeof(gconf::shm::v2::TradePayload) == 56);
+static_assert(sizeof(gconf::shm::v2::TradeEntry) == 64);
 #include "output/sink.hpp"
 
 namespace mdreplay {
+
+using ReplayBookTickBoard = gconf::shm::v2::BookTickBoard<
+    gconf::sym::bnFu::N_LIDS>;
+using ReplayDepthBoard = gconf::shm::v2::DepthBoard<
+    gconf::sym::bnFu::N_LIDS>;
+static_assert(gconf::shm::v2::SegSpec<ReplayBookTickBoard>::capacity == 27);
+static_assert(gconf::shm::v2::SegSpec<ReplayDepthBoard>::capacity == 27);
+
+[[nodiscard]] inline std::uint32_t latency_fraction_ns(
+    std::int64_t exchange_ns, std::int64_t local_ns) noexcept {
+  if (local_ns <= exchange_ns) return 0;
+  const auto difference = static_cast<std::uint64_t>(local_ns - exchange_ns);
+  return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+      difference, std::numeric_limits<std::uint32_t>::max()
+  ));
+}
 
 class ShmSegment {
 public:
@@ -64,10 +87,9 @@ public:
 
     auto* hdr = static_cast<v2::SegHeader*>(base);
     if (create) {
-      // 铁律 1(逐字节可复现):now_ns=0 → 段头 created_ns=0;jt_dev3 seg_header 无 creator_pid/heartbeat
-      // 等非确定字段,故段头逐字节确定,无需额外清零。(若日后 gconf seg_header 引入 pid/心跳字段,
-      // 须在此清零它们,否则两遍产物字节不一致。)
+      // 回放段是被动制品，不提供 owner liveness。时间与 pid 均归零，保证相同输入的段逐字节可复现。
       v2::seg_init(*hdr, kind, entry_size, capacity, schema_hash, 0);
+      hdr->creator_pid = 0;
     } else {
       const v2::SegError e = v2::seg_check(*hdr, kind, entry_size, capacity, schema_hash);
       if (e != v2::SegError::Ok && e != v2::SegError::SchemaDrift) {
@@ -103,17 +125,25 @@ private:
   int         fd_{-1};
 };
 
-// Book Record → BookTickBoard.slot[lid] 写 BBO(最优档)。gconf v1.2.2 行情段只有单档 book tick,
+template <class Segment>
+[[nodiscard]] Result<ShmSegment> open_segment(
+    const std::string& name, bool create) {
+  using Spec = gconf::shm::v2::SegSpec<Segment>;
+  return ShmSegment::open(name, sizeof(Segment), Spec::kind, Spec::entry_size,
+                          Spec::capacity, Spec::schema_hash, create);
+}
+
+// Book Record → BookTickBoard.slot[lid] 写 BBO(最优档)。
 // 输入若多档则只取 L0(截断)。先 claim_if_newer(update_id 真值)赢得本槽再 write(单写者天然赢;
-// 若遇非递增的陈旧 update_id 则跳过,符合"只接受更新的盘口版本"语义)。延迟字段回放无 → 0。
+// 若遇非递增的陈旧 update_id 则跳过,符合"只接受更新的盘口版本"语义)。
 class BookSink : public Sink {
 public:
-  explicit BookSink(gconf::shm::v2::BookTickBoard* board) : board_(board) {}
+  explicit BookSink(ReplayBookTickBoard* board) : board_(board) {}
   Result<void> write(const Record& r) override {
     std::uint64_t replaced_old = 0;  // claim_if_newer 出参:被替换的旧 uid;单写者回放用不到
     if (board_->claim_if_newer(r.gid, r.update_id, replaced_old))  // r.gid 即 LID
       board_->slot[r.gid].write(r.ts_ns, r.update_id, r.bid_px[0], r.bid_qty[0], r.ask_px[0],
-                                r.ask_qty[0], 0, 0, 0,  // kernel/shm/E 延迟:回放无
+                                r.ask_qty[0], 0, latency_fraction_ns(r.ts_ns, r.local_ns), 0,
                                 r.gid, r.price_scale, r.qty_scale, 0 /*path_idx*/, 0 /*nic*/, 0 /*remote_ip*/);
     else
       ++deduped_;  // update_id ≤ 该 LID 已记录(非递增)→ **未写段**。clean 回放数据恒 0
@@ -131,19 +161,19 @@ public:
   [[nodiscard]] std::uint64_t deduped() const noexcept { return deduped_; }
 
 private:
-  gconf::shm::v2::BookTickBoard* board_;
-  std::uint64_t                 deduped_{0};
+  ReplayBookTickBoard* board_;
+  std::uint64_t        deduped_{0};
 };
 
 // 多档 Record → DepthBoard.slot[lid] 写全档(depth>1 时用;depth==1 仍走 BookSink/BookTickBoard)。
 // 与 BookSink 同套 claim_if_newer(update_id) 去重语义,只是写全 depth 档而非截断 L0。
 class DepthSink : public Sink {
 public:
-  explicit DepthSink(gconf::shm::v2::DepthBoard* board) : board_(board) {}
+  explicit DepthSink(ReplayDepthBoard* board) : board_(board) {}
   Result<void> write(const Record& r) override {
     std::uint64_t replaced_old = 0;  // claim_if_newer 出参:单写者回放用不到
     if (board_->claim_if_newer(r.gid, r.update_id, replaced_old))  // r.gid 即 LID
-      board_->slot[r.gid].write(r.ts_ns, 0 /*local_ns:回放无*/, r.update_id, r.gid, r.price_scale, r.qty_scale,
+      board_->slot[r.gid].write(r.ts_ns, r.local_ns, r.update_id, r.gid, r.price_scale, r.qty_scale,
                                 r.depth, r.bid_px.data(), r.bid_qty.data(), r.ask_px.data(), r.ask_qty.data());
     else
       ++deduped_;  // update_id 非递增 → 未写段(同 BookSink 语义)
@@ -160,7 +190,7 @@ public:
   [[nodiscard]] std::uint64_t deduped() const noexcept { return deduped_; }
 
 private:
-  gconf::shm::v2::DepthBoard*   board_;
+  ReplayDepthBoard* board_;
   std::uint64_t deduped_{0};
 };
 
@@ -168,15 +198,16 @@ class TradeSink : public Sink {
 public:
   explicit TradeSink(gconf::shm::v2::TradeRing* ring) : ring_(ring) {}
   Result<void> write(const Record& r) override {
-    gconf::shm::v2::TradePayload p;
+    gconf::shm::v2::TradePayload p{};
     p.exch_ns          = r.ts_ns;
     p.px               = r.px;
     p.qty              = r.qty;
-    p.global_symbol_id = r.gid;
-    p.side             = r.side;
+    p.symbol_lid       = r.gid;
+    p.is_buy_maker     = r.side;
     p.price_scale      = r.price_scale;
     p.qty_scale        = r.qty_scale;
-    p.trade_id         = r.trade_id;
+    p.shm_t_ns_frac    = latency_fraction_ns(r.ts_ns, r.local_ns);
+    p.update_id        = r.trade_id;
     ring_->publish(p);
     ++published_;
     return {};

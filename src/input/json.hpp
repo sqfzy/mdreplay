@@ -1,6 +1,6 @@
 #pragma once
 // json.hpp — JSONL(每行一个 JSON 对象)→ 有序 Record 源。字段同 csv;价/量为**字符串**(沿用精度)。
-// 例:{"ts":1782204110953000000,"symbol":"SOLUSDT","bid_px":"68.84","bid_qty":"1906.67",...}
+// 例:{"ts":1782204110953000000,"local_ns":1782204110953100000,"symbol":"SOLUSDT",...}
 
 #include <array>
 #include <cstddef>
@@ -55,6 +55,13 @@ private:
     std::expected<Record, SkipReason> rec = std::unexpected(SkipReason::BadField);
     try {
       const auto ts = j.at("ts").get<std::int64_t>();
+      const auto local_ns = j.contains("local_ns")
+                                ? j.at("local_ns").get<std::int64_t>()
+                                : ts;
+      if (local_ns <= 0) {
+        skips_->add(SkipReason::BadTimestamp);
+        return std::nullopt;
+      }
       sym           = j.at("symbol").get<std::string>();
       if (kind_ == Kind::Book) {
         const auto present = [&](std::size_t k) { return j.contains("bid_px_" + std::to_string(k)); };
@@ -62,7 +69,7 @@ private:
         if (!d) {  // 残缺/>5 档:自描述告知一次(json 逐行,避免每行刷屏),仍按 BadField 跳该行
           if (!depth_warned_) {
             const std::size_t got = highest_book_level(present) + 1;
-            spdlog::warn("json '{}': book 档数 {} 不受支持(只支持 {{1,5,10,15,20,25}} 档,不截断、不跳档);"
+            spdlog::warn("json '{}': book 档数 {} 不受支持(只支持 {{1,5,10,15,20}} 档,不截断、不跳档);"
                          "该类行将按坏行跳过", path_, got);
             depth_warned_ = true;
           }
@@ -91,10 +98,18 @@ private:
           saqty_[k] = j.at("ask_qty" + s).get<std::string>(); aqty_[k] = saqty_[k];
         }
         rec = make_book_record(ts, upd, sym, std::span(bpx_).first(depth), std::span(bqty_).first(depth),
-                               std::span(apx_).first(depth), std::span(aqty_).first(depth));
+                               std::span(apx_).first(depth), std::span(aqty_).first(depth), local_ns);
       } else {
+        std::string trade_id{"0"};
+        if (j.contains("trade_id")) {
+          const auto& value = j.at("trade_id");
+          trade_id = value.is_string()
+                         ? value.get<std::string>()
+                         : std::to_string(value.get<std::uint64_t>());
+        }
         rec = make_trade_record(ts, sym, j.at("side").get<std::int64_t>(),
-                                j.at("px").get<std::string>(), j.at("qty").get<std::string>());
+                                j.at("px").get<std::string>(), j.at("qty").get<std::string>(),
+                                trade_id, local_ns);
       }
     } catch (const nlohmann::json::exception&) {
       skips_->add(SkipReason::BadField);

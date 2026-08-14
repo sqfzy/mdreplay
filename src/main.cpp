@@ -15,9 +15,10 @@
 
 #include <spdlog/spdlog.h>
 
+#include <gconf/exchange/binance/bn_fu_lid.h>
 #include <gconf/shm/v2/booktick_board.h>
-#include <gconf/shm/v2/trade.h>
-#include <gconf/symbol/symbol_idx.h>
+#include <gconf/shm/v2/depth_level_board.h>
+#include <gconf/shm/v2/trade_board.h>
 
 #include "core/clock.hpp"
 #include "core/config.hpp"
@@ -145,28 +146,22 @@ struct Output {
   std::unique_ptr<mdreplay::Sink> sink;
 };
 
-// 输出恒为 shm:book depth==1 → BookTickBoard(单档 BBO,gconf v1.2.2 生产段,契约不变);
-// book depth>1 → DepthBoard(mdreplay 本地多档段,写全档);trade → TradeRing(临时旧段)。
+// 输出恒为当前 gconf shm:book depth==1 → BookTickBoard<27>，depth>1 → DepthBoard<27>，
+// trade → TradeRing(8192)。
 [[nodiscard]] Result<Output> open_output(const mdreplay::OutputCfg& o, Kind kind, std::size_t depth) {
   if (kind == Kind::Book && depth == 1) {  // BBO:走生产 BookTickBoard,逐字节不变
-    auto seg = mdreplay::ShmSegment::open(o.path, sizeof(v2::BookTickBoard), v2::SegKind::Board,
-                                          sizeof(v2::BookTickBoardSlot), gconf::sym::N_SYMS,
-                                          v2::kBoardSchemaHash, o.create);
+    auto seg = mdreplay::open_segment<mdreplay::ReplayBookTickBoard>(o.path, o.create);
     if (!seg) return std::unexpected(seg.error());
-    auto* board = reinterpret_cast<v2::BookTickBoard*>(seg->base());
+    auto* board = reinterpret_cast<mdreplay::ReplayBookTickBoard*>(seg->base());
     return Output{std::move(*seg), std::make_unique<mdreplay::BookSink>(board)};
   }
   if (kind == Kind::Book) {  // depth>1:走 gconf 多档 DepthBoard,写全 depth 档
-    auto seg = mdreplay::ShmSegment::open(o.path, sizeof(v2::DepthBoard), v2::SegKind::Board,
-                                          sizeof(v2::DepthBoardSlot), gconf::sym::N_SYMS,
-                                          v2::kDepthBoardSchemaHash, o.create);
+    auto seg = mdreplay::open_segment<mdreplay::ReplayDepthBoard>(o.path, o.create);
     if (!seg) return std::unexpected(seg.error());
-    auto* board = reinterpret_cast<v2::DepthBoard*>(seg->base());
+    auto* board = reinterpret_cast<mdreplay::ReplayDepthBoard*>(seg->base());
     return Output{std::move(*seg), std::make_unique<mdreplay::DepthSink>(board)};
   }
-  auto seg = mdreplay::ShmSegment::open(o.path, sizeof(v2::TradeRing), v2::SegKind::BcastRing,
-                                        sizeof(v2::TradeEntry), v2::TRADE_RING_CAP,
-                                        v2::kTradeSchemaHash, o.create);
+  auto seg = mdreplay::open_segment<v2::TradeRing>(o.path, o.create);
   if (!seg) return std::unexpected(seg.error());
   auto* ring = reinterpret_cast<v2::TradeRing*>(seg->base());
   return Output{std::move(*seg), std::make_unique<mdreplay::TradeSink>(ring)};
@@ -233,8 +228,9 @@ void replay(const Config& cfg, std::vector<std::unique_ptr<mdreplay::Source>> so
     const auto tagged = merger.next();
     if (!tagged) break;
     const mdreplay::Record& rec = tagged->rec;
-    if (first) { first = false; log_init_delay(cfg, rec.ts_ns); }  // 真正首条(已过窗口)→ 延迟准确
-    clock.pace_to(rec.ts_ns, mdreplay::g_stop_requested);
+    const std::int64_t replay_ns = mdreplay::replay_timestamp_ns(rec);
+    if (first) { first = false; log_init_delay(cfg, replay_ns); }
+    clock.pace_to(replay_ns, mdreplay::g_stop_requested);
     if (mdreplay::stop_requested()) break;  // pacing 被信号打断 → 不发这条半路事件,停在干净边界
     if (!opens[tagged->unit].sink->write(rec)) ++write_fails;  // 按 unit 路由;写失败计数、不静默吞
     reporter.on_event(rec);

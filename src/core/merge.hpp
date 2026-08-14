@@ -1,7 +1,7 @@
 #pragma once
 // merge.hpp — N 路归并:把多个各自有序的 Source 合成一条全局有序 Record 流,并标记每条来自哪个 unit。
 //
-// 序 = (ts_ns, 源序)稳定确定 —— 这是回放可复现的命根,通用 tiebreak,不含任何 venue/口径规则。
+// 序 = (local_ns, 源序)稳定确定；缺 local_ns 的历史输入退化为交易所时间。
 // 多路回放:每个 Source 归属一个 unit(= 一个 [[replays]]),next() 返回 {rec, unit} 供按 unit 路由到
 // 各自的 Sink。时间窗 [start,end] 闭区间**按 unit** 过滤(每路独立窗):某源头 < 本路 start 跳过、
 // > 本路 end 则该源出堆(其余更大,无需再看)。全局终止 = 堆空。
@@ -48,9 +48,10 @@ public:
       const Record rec = *sources_[top.src]->peek();  // 入堆时已确保非空
       sources_[top.src]->advance();
 
-      if (rec.ts_ns > end) continue;     // 超本路上界 → 该源后续更大,**不再 push_head**(出堆)
+      const std::int64_t replay_ns = replay_timestamp_ns(rec);
+      if (replay_ns > end) continue;     // 超本路上界 → 该源后续更大,**不再 push_head**(出堆)
       push_head(top.src);                // 仍在窗内/早于窗 → 继续供给该源下一条
-      if (rec.ts_ns < start) continue;   // 早于本路下界 → 跳过,不发
+      if (replay_ns < start) continue;   // 早于本路下界 → 跳过,不发
       return Tagged{rec, unit};
     }
     return std::nullopt;
@@ -67,7 +68,9 @@ private:
   };
 
   void push_head(std::size_t i) {
-    if (const Record* r = sources_[i]->peek()) heap_.push(HeapItem{r->ts_ns, i});
+    if (const Record* r = sources_[i]->peek()) {
+      heap_.push(HeapItem{replay_timestamp_ns(*r), i});
+    }
   }
 
   std::vector<std::unique_ptr<Source>>                                sources_;

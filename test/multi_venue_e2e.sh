@@ -3,10 +3,11 @@
 # 两路都是 book(venue A=SOLUSDT、venue B=BNBUSDT),各写自己的段;B 配本路时间窗排除末行。
 # 验证:① 各 venue 数据只落各自段(无串段)② BookTickBoard latest-wins 下 B 的"最新"被窗口裁掉末行。
 # 这条恰好补 multi_e2e.sh(book+trade,不同 kind 天然不串段)没覆盖的「同 kind 路由 + 窗口接线」。退出码 0=通过。
-set -uo pipefail
+set -euo pipefail
 
 readonly DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"   # 脚本在 test/,工程根在上一级
-readonly BIN="$DIR/build/linux/x86_64/release/mdreplay"
+readonly ARCH="$([ "$(uname -m)" = aarch64 ] && echo arm64 || uname -m)"
+readonly BIN="$DIR/build/linux/$ARCH/release/mdreplay"
 readonly SEG_A="/shm_venue_a"
 readonly SEG_B="/shm_venue_b"
 readonly TMP="$(mktemp -d)"
@@ -59,16 +60,18 @@ cat > "$TMP/reader.cpp" <<'CPP'
 #include <cstdio>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <gconf/exchange/binance/bn_fu_lid.h>
 #include <gconf/shm/v2/booktick_board.h>
 namespace v2 = gconf::shm::v2;
-static v2::BookTickBoard* map_ro(const char* name) {
+using Board = v2::BookTickBoard<gconf::sym::bnFu::N_LIDS>;
+static Board* map_ro(const char* name) {
   int fd = ::shm_open(name, O_RDONLY, 0);
   if (fd < 0) { std::perror("shm_open"); return nullptr; }
-  auto* p = reinterpret_cast<v2::BookTickBoard*>(
-      ::mmap(nullptr, sizeof(v2::BookTickBoard), PROT_READ, MAP_SHARED, fd, 0));
+  auto* p = reinterpret_cast<Board*>(
+      ::mmap(nullptr, sizeof(Board), PROT_READ, MAP_SHARED, fd, 0));
   return p == MAP_FAILED ? nullptr : p;
 }
-static std::uint64_t uid_of(v2::BookTickBoard* b, int lid) {
+static std::uint64_t uid_of(Board* b, int lid) {
   v2::BookTickBoardSlot s; (void)b->slot[lid].read(s); return s.update_id;
 }
 int main(int argc, char** argv) {

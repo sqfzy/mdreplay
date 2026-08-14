@@ -107,6 +107,7 @@ inline void split_csv(std::string_view line, std::vector<std::string_view>& fiel
 // 一行各需求字段在切分结果里的列下标(表头阶段一次解析)。book [0..depth) 有效。
 struct CsvCols {
   std::size_t                        ts = 0, symbol = 0;
+  std::size_t                        local_ns = SIZE_MAX;
   std::size_t                        side = 0, px = 0, qty = 0;  // trade
   std::size_t                        trade_id = SIZE_MAX;        // trade 成交 ID 列(可选;缺=SIZE_MAX)
   std::size_t                        depth = 0, update_id = 0;   // book(档数 + 更新序号列)
@@ -125,6 +126,7 @@ struct CsvCols {
   if (!ts || !sym) return std::unexpected(Error::CsvSchema);
   c.ts = *ts;
   c.symbol = *sym;
+  if (const auto local = idx("local_ns")) c.local_ns = *local;
   if (kind == Kind::Book) {
     const auto uid = idx("update_id");  // book 段 BookTickBoard 需交易所更新序号真值
     if (!uid) return std::unexpected(Error::CsvSchema);
@@ -174,6 +176,15 @@ private:
     if (fields_.size() != n_cols_) { skips_->add(SkipReason::Malformed); return std::nullopt; }
     const auto ts = detail::to_i64(fields_[cols_.ts]);
     if (!ts) { skips_->add(SkipReason::BadTimestamp); return std::nullopt; }
+    std::int64_t local_ns = *ts;
+    if (cols_.local_ns != SIZE_MAX) {
+      const auto parsed_local = detail::to_i64(fields_[cols_.local_ns]);
+      if (!parsed_local || *parsed_local <= 0) {
+        skips_->add(SkipReason::BadTimestamp);
+        return std::nullopt;
+      }
+      local_ns = *parsed_local;
+    }
     const auto sym = fields_[cols_.symbol];
     std::expected<Record, SkipReason> rec = std::unexpected(SkipReason::BadField);  // 默认:side 坏
     if (kind_ == Kind::Book) {
@@ -185,11 +196,14 @@ private:
       }
       rec = make_book_record(*ts, *uid, sym, std::span(bpx_).first(cols_.depth),
                              std::span(bqty_).first(cols_.depth), std::span(apx_).first(cols_.depth),
-                             std::span(aqty_).first(cols_.depth));
+                             std::span(aqty_).first(cols_.depth), local_ns);
     } else if (const auto side = detail::to_i64(fields_[cols_.side])) {
       const std::string_view tid = (cols_.trade_id != SIZE_MAX && cols_.trade_id < fields_.size())
                                         ? fields_[cols_.trade_id] : std::string_view{"0"};
-      rec = make_trade_record(*ts, sym, *side, fields_[cols_.px], fields_[cols_.qty], tid);
+      rec = make_trade_record(
+          *ts, sym, *side, fields_[cols_.px], fields_[cols_.qty], tid,
+          local_ns
+      );
     }
     if (!rec) { account_build_failure(*skips_, rec.error(), sym); return std::nullopt; }
     return *rec;
@@ -232,7 +246,7 @@ private:
         return false;
       };
       const std::size_t got = highest_book_level([&](std::size_t k) { return idx("bid_px_" + std::to_string(k)); }) + 1;
-      spdlog::error("csv '{}': book 档数 {} 不受支持 → 跳过该文件。mdreplay 只接受 {{1,5,10,15,20,25}} 档"
+      spdlog::error("csv '{}': book 档数 {} 不受支持 → 跳过该文件。mdreplay 只接受 {{1,5,10,15,20}} 档"
                     "(1=BBO 列 bid_px/...;d>1 需连续列 ..._1.._{{d-1}}),不截断、不补齐、不跳档。", path, got);
     }
     return std::unexpected(cols.error());
