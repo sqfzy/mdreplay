@@ -4,8 +4,10 @@
 // 全局归并成一条有序流,按 unit 路由到各自的 Sink。单路 = 写 1 个 [[replays]],行为与旧版逐字节一致。
 // 编排:解析参数 → 加载配置 → 逐路开输出 + 载入源(拼全局列表 + 记 unit) → 全局归并按节奏路由回放。
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -18,6 +20,7 @@
 #include <gconf/exchange/binance/bn_fu_lid.h>
 #include <gconf/shm/v2/booktick_board.h>
 #include <gconf/shm/v2/depth_level_ring.h>
+#include <gconf/shm/v2/replay_flow_control.h>
 #include <gconf/shm/v2/trade_board.h>
 
 #include "core/clock.hpp"
@@ -25,6 +28,7 @@
 #include "core/merge.hpp"
 #include "core/record.hpp"
 #include "core/report.hpp"
+#include "core/replay_flow_control.hpp"
 #include "core/signal.hpp"
 #include "core/skip.hpp"
 #include "input/csv.hpp"
@@ -45,6 +49,7 @@ void print_usage() {
   std::puts(
       "mdreplay — 多路同步回放(任意格式 → shm)。每路 (input→output) 由 config 的 [[replays]] 定义,\n"
       "N 路共享顶层 realtime/init_ts 一条时钟。per-replay 字段(input/output/start/end)只在 config 配置;\n"
+      "严格快速回放可在 config 增加可选 [flow_control] sidecar；该 section 无 CLI 覆盖。\n"
       "下列为全局 flag,覆盖 config 同名项。\n"
       "  --config <path>                 配置文件(默认 config.toml)\n"
       "  --realtime <0~1>                全局节奏:1=原速,0.5=2×,0=尽快可复现(顶层 realtime)\n"
@@ -142,8 +147,13 @@ struct CliOverrides {
 
 // 一个输出:shm 段(保活 mmap)+ sink。vector<Output> 在回放期保活所有段。
 struct Output {
+  enum class Role { BookTick, DepthLevel, Trade };
+
   mdreplay::ShmSegment            seg;
   std::unique_ptr<mdreplay::Sink> sink;
+  Role role;
+  const std::atomic<std::uint64_t>* published_head{nullptr};
+  bool created{false};
 };
 
 // 输出恒为当前 gconf shm:book depth==1 → BookTickBoard<27>，depth>1 → DepthLevelRing，
@@ -153,19 +163,33 @@ struct Output {
     auto seg = mdreplay::open_segment<mdreplay::ReplayBookTickBoard>(o.path, o.create);
     if (!seg) return std::unexpected(seg.error());
     auto* board = reinterpret_cast<mdreplay::ReplayBookTickBoard*>(seg->base());
-    return Output{std::move(*seg), std::make_unique<mdreplay::BookSink>(board)};
+    return Output{
+        std::move(*seg),
+        std::make_unique<mdreplay::BookSink>(board),
+        Output::Role::BookTick,
+        nullptr,
+        o.create};
   }
   if (kind == Kind::Book) {  // depth>1:逐条发布完整 depth_level 更新
     auto seg = mdreplay::open_segment<v2::DepthLevelRing>(o.path, o.create);
     if (!seg) return std::unexpected(seg.error());
     auto* ring = reinterpret_cast<v2::DepthLevelRing*>(seg->base());
     return Output{
-        std::move(*seg), std::make_unique<mdreplay::DepthLevelSink>(ring)};
+        std::move(*seg),
+        std::make_unique<mdreplay::DepthLevelSink>(ring),
+        Output::Role::DepthLevel,
+        &ring->head,
+        o.create};
   }
   auto seg = mdreplay::open_segment<v2::TradeRing>(o.path, o.create);
   if (!seg) return std::unexpected(seg.error());
   auto* ring = reinterpret_cast<v2::TradeRing*>(seg->base());
-  return Output{std::move(*seg), std::make_unique<mdreplay::TradeSink>(ring)};
+  return Output{
+      std::move(*seg),
+      std::make_unique<mdreplay::TradeSink>(ring),
+      Output::Role::Trade,
+      &ring->head,
+      o.create};
 }
 
 // 探测输入档数(决定 book 输出段:1=BookTickBoard / >1=DepthLevelRing)。取首个非空源首条记录档数;
@@ -215,30 +239,181 @@ void log_init_delay(const Config& cfg, std::int64_t first_ts) {
     spdlog::info("init_ts={}ns → 首个被回放事件(ts={}ns)约 {:.1f}s 后播出", *cfg.init_ts, first_ts, delay_s);
 }
 
+struct FlowControlHeads {
+  const std::atomic<std::uint64_t>* depth{nullptr};
+  const std::atomic<std::uint64_t>* trade{nullptr};
+};
+
+[[nodiscard]] std::optional<FlowControlHeads> find_flow_control_heads(
+    const std::vector<Output>& outputs) {
+  FlowControlHeads heads;
+  for (const Output& output : outputs) {
+    if (!output.created) return std::nullopt;
+    if (output.role == Output::Role::DepthLevel) {
+      if (heads.depth != nullptr) return std::nullopt;
+      heads.depth = output.published_head;
+    } else if (output.role == Output::Role::Trade) {
+      if (heads.trade != nullptr) return std::nullopt;
+      heads.trade = output.published_head;
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (heads.depth == nullptr || heads.trade == nullptr) return std::nullopt;
+  return heads;
+}
+
+[[nodiscard]] bool flow_batch_has_capacity(
+    const mdreplay::Tagged& tagged,
+    const std::vector<Output>& outputs,
+    std::uint64_t depth_start_head,
+    std::uint64_t trade_start_head) {
+  const Output& output = outputs[tagged.unit];
+  if (output.role == Output::Role::DepthLevel) {
+    return output.published_head->load(std::memory_order_relaxed)
+        - depth_start_head < v2::DepthLevelRing::CAP;
+  }
+  if (output.role == Output::Role::Trade) {
+    return output.published_head->load(std::memory_order_relaxed)
+        - trade_start_head < v2::TradeRing::CAP;
+  }
+  return false;
+}
+
+[[nodiscard]] bool publish_tagged_record(
+    const mdreplay::Tagged& tagged,
+    mdreplay::Clock& clock,
+    mdreplay::Reporter& reporter,
+    std::vector<Output>& outputs) {
+  const mdreplay::Record& record = tagged.rec;
+  const std::int64_t timestamp_ns = mdreplay::replay_timestamp_ns(record);
+  clock.pace_to(timestamp_ns, mdreplay::g_stop_requested);
+  if (mdreplay::stop_requested()) return false;
+  const auto result = outputs[tagged.unit].sink->write(record);
+  if (!result) {
+    spdlog::error(
+        "sink write failed unit={} ts_ns={} error={}",
+        tagged.unit,
+        timestamp_ns,
+        mdreplay::to_string(result.error()));
+    return false;
+  }
+  reporter.on_event(record);
+  return true;
+}
+
+[[nodiscard]] bool replay_without_flow_control(
+    const Config& config,
+    mdreplay::Merger& merger,
+    mdreplay::Clock& clock,
+    mdreplay::Reporter& reporter,
+    std::vector<Output>& outputs) {
+  bool first = true;
+  while (!mdreplay::stop_requested()) {
+    const auto tagged = merger.next();
+    if (!tagged) return true;
+    if (first) {
+      first = false;
+      log_init_delay(config, mdreplay::replay_timestamp_ns(tagged->rec));
+    }
+    if (!publish_tagged_record(*tagged, clock, reporter, outputs)) {
+      return mdreplay::stop_requested();
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool replay_with_flow_control(
+    const Config& config,
+    mdreplay::Merger& merger,
+    mdreplay::Clock& clock,
+    mdreplay::Reporter& reporter,
+    std::vector<Output>& outputs,
+    mdreplay::ReplayFlowRuntime& flow,
+    const FlowControlHeads& heads) {
+  std::optional<mdreplay::Tagged> pending = merger.next();
+  if (!pending) return true;
+  log_init_delay(config, mdreplay::replay_timestamp_ns(pending->rec));
+  std::int64_t target_local_ts_ns = mdreplay::ceil_factor_second_ns(
+      mdreplay::replay_timestamp_ns(pending->rec));
+  const std::int64_t settle_delay_ns =
+      static_cast<std::int64_t>(flow.config.settle_delay_ms) * 1'000'000;
+
+  while (pending && !mdreplay::stop_requested()) {
+    const std::uint64_t depth_start_head =
+        heads.depth->load(std::memory_order_acquire);
+    const std::uint64_t trade_start_head =
+        heads.trade->load(std::memory_order_acquire);
+    const std::int64_t publish_through_ns =
+        target_local_ts_ns + settle_delay_ns;
+    std::int64_t diagnostic_factor_ts_ns = 0;
+    while (pending
+           && mdreplay::replay_timestamp_ns(pending->rec)
+               <= publish_through_ns) {
+      if (!flow_batch_has_capacity(
+              *pending, outputs, depth_start_head, trade_start_head)) {
+        mdreplay::fail_replay_flow(
+            flow, v2::ReplayFlowFatalCode::InputOrOutputFailure);
+        spdlog::error(
+            "flow_control: batch exceeds ring capacity before target can be acknowledged "
+            "target_local_ts_ns={} depth_start_head={} depth_head={} "
+            "trade_start_head={} trade_head={}",
+            target_local_ts_ns,
+            depth_start_head,
+            heads.depth->load(std::memory_order_acquire),
+            trade_start_head,
+            heads.trade->load(std::memory_order_acquire));
+        return false;
+      }
+      if (!publish_tagged_record(*pending, clock, reporter, outputs)) {
+        mdreplay::fail_replay_flow(
+            flow,
+            mdreplay::stop_requested()
+                ? v2::ReplayFlowFatalCode::ProducerStopped
+                : v2::ReplayFlowFatalCode::InputOrOutputFailure);
+        return false;
+      }
+      diagnostic_factor_ts_ns = std::max(
+          diagnostic_factor_ts_ns,
+          mdreplay::ceil_factor_second_ns(pending->rec.ts_ns));
+      pending = merger.next();
+    }
+    const std::uint64_t depth_head =
+        heads.depth->load(std::memory_order_acquire);
+    const std::uint64_t trade_head =
+        heads.trade->load(std::memory_order_acquire);
+    if (!mdreplay::publish_replay_batch_and_wait(
+            flow,
+            depth_head,
+            trade_head,
+            diagnostic_factor_ts_ns,
+            mdreplay::g_stop_requested)) {
+      return false;
+    }
+    target_local_ts_ns += mdreplay::kFactorSecondNs;
+  }
+  return !mdreplay::stop_requested();
+}
+
 // 全局归并 + 按 unit 路由回放。
-void replay(const Config& cfg, std::vector<std::unique_ptr<mdreplay::Source>> sources,
-            std::vector<std::size_t> src_unit,
-            std::vector<std::pair<std::int64_t, std::int64_t>> unit_window,
-            std::vector<Output>& opens, const mdreplay::SkipStats& skips) {
+[[nodiscard]] bool replay(
+    const Config& cfg,
+    std::vector<std::unique_ptr<mdreplay::Source>> sources,
+    std::vector<std::size_t> src_unit,
+    std::vector<std::pair<std::int64_t, std::int64_t>> unit_window,
+    std::vector<Output>& opens,
+    const mdreplay::SkipStats& skips,
+    mdreplay::ReplayFlowRuntime* flow,
+    const FlowControlHeads* flow_heads) {
   mdreplay::Merger   merger(std::move(sources), std::move(src_unit), std::move(unit_window));
   mdreplay::Clock    clock(cfg.realtime, cfg.init_ts);  // init_ts 缺省=自动锚首个被回放事件
   mdreplay::Reporter reporter(cfg.progress_sec, skips);  // skip 惰性累加,reporter 实时读 total
-  std::uint64_t      write_fails = 0;                    // sink 写失败计数(不丢信号,收尾 WARN)
-  bool               first = true;
-  while (!mdreplay::stop_requested()) {
-    const auto tagged = merger.next();
-    if (!tagged) break;
-    const mdreplay::Record& rec = tagged->rec;
-    const std::int64_t replay_ns = mdreplay::replay_timestamp_ns(rec);
-    if (first) { first = false; log_init_delay(cfg, replay_ns); }
-    clock.pace_to(replay_ns, mdreplay::g_stop_requested);
-    if (mdreplay::stop_requested()) break;  // pacing 被信号打断 → 不发这条半路事件,停在干净边界
-    if (!opens[tagged->unit].sink->write(rec)) ++write_fails;  // 按 unit 路由;写失败计数、不静默吞
-    reporter.on_event(rec);
-  }
+  const bool ok = flow == nullptr
+      ? replay_without_flow_control(cfg, merger, clock, reporter, opens)
+      : replay_with_flow_control(
+            cfg, merger, clock, reporter, opens, *flow, *flow_heads);
   reporter.finish();
-  if (write_fails > 0)  // 正常回放恒 0;>0 = sink 写入有失败(段满/契约异常),不该静默
-    spdlog::warn("sink 写入失败 {} 条(未落段);请检查输出段状态", write_fails);
+  return ok;
 }
 
 // 打印一路装配结果(段类型 + 窗口边界,sentinel 渲染成「最早/最晚」)。
@@ -325,10 +500,51 @@ int main(int argc, char** argv) {
   spdlog::info("loaded {} replays, {} sources total, realtime={}", cfg->replays.size(),
                global_sources.size(), cfg->realtime);
 
-  replay(*cfg, std::move(global_sources), std::move(src_unit), std::move(unit_window), opens, skips);
+  std::optional<mdreplay::ShmSegment> flow_segment;
+  std::optional<mdreplay::ReplayFlowRuntime> flow_runtime;
+  std::optional<FlowControlHeads> flow_heads;
+  if (cfg->flow_control) {
+    flow_heads = find_flow_control_heads(opens);
+    if (!flow_heads) {
+      spdlog::error(
+          "flow_control requires exactly one depth_level output and one trade output, with no other outputs");
+      return 1;
+    }
+    auto opened = mdreplay::open_segment<v2::ReplayFlowControl>(
+        cfg->flow_control->path, true);
+    if (!opened) {
+      spdlog::error(
+          "open flow_control '{}' failed: {}",
+          cfg->flow_control->path,
+          mdreplay::to_string(opened.error()));
+      return 1;
+    }
+    flow_segment = std::move(*opened);
+    auto* control = reinterpret_cast<v2::ReplayFlowControl*>(
+        flow_segment->base());
+    flow_runtime.emplace();
+    mdreplay::initialize_replay_flow_runtime(
+        *flow_runtime, *control, *cfg->flow_control);
+    spdlog::info(
+        "flow_control enabled path={} session_nonce={} settle_delay_ms={} consumer_timeout_ms={}",
+        cfg->flow_control->path,
+        flow_runtime->session_nonce,
+        flow_runtime->config.settle_delay_ms,
+        flow_runtime->config.consumer_timeout_ms);
+  }
+
+  const bool replay_ok = replay(
+      *cfg,
+      std::move(global_sources),
+      std::move(src_unit),
+      std::move(unit_window),
+      opens,
+      skips,
+      flow_runtime ? &*flow_runtime : nullptr,
+      flow_heads ? &*flow_heads : nullptr);
   for (auto& o : opens) o.sink->on_finish();  // 各路去向相关收尾(trade 环绕圈告警等)
   if (mdreplay::stop_requested())
     spdlog::warn("收到中断信号,已优雅停止(产出截至中断点有效,下方为截至此刻的汇总)");
   skips.log_summary();  // 流式:回放后一次性交代分原因明细 + 未知符号 WARN
-  return 0;
+  return replay_ok ? 0 : 1;
 }

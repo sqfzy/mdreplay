@@ -26,6 +26,7 @@ bash test/mem_check.sh                        # 内存回归守门(操作级:跑
 bash test/booktick_e2e.sh                     # 端到端(BBO):拟真 1 档 book → BookTickBoard shm → 另进程按 v1.2.2 契约读回核对
 bash test/depth_e2e.sh                        # 端到端(多档):5 档 book → DepthLevelRing → 独立消费者原序 drain
 bash test/depth20_e2e.sh                      # 端到端(满档 20):验证 L0/L12/L19 与三条更新原序保留
+bash test/flow_control_e2e.sh                  # Linux:严格快速回放 sidecar，消费者 drain 到公布 heads 后 ACK
 bash test/trade_e2e.sh                        # 端到端(成交):拟真 trade → TradeRing shm → 另进程 drain 逐条读回核对(价量+scale+GID+side+顺序)
 bash test/multi_e2e.sh                        # 端到端(多路):一个 config 两路(book+trade)单进程同钟 → 另进程同时读回两段核对路由
 bash test/multi_venue_e2e.sh                  # 端到端(同 kind 多 venue):两路 book 各写各段 + per-replay 窗口 → 验无串段、窗口裁末行
@@ -80,7 +81,7 @@ input/<fmt>  →  core(归并 + 节奏)  →  output(shm)
 
 1. **可复现是核心卖点**:`realtime=0`(尽快)下产出**逐字节确定** —— 归并序固定、`exch_ns` 取数据值、段头 `created_ns=0`。同一输入跑两遍逐字节一致;csv/json 经定点编码 → shm 段**数值无损**(尾随零归一,68.80→6880@scale2)。改动**任何**影响归并序、定点编码、段头初值的代码,都可能破坏这一保证 —— 改完务必重跑两遍对比字节。
 2. **book 必带 update_id，不清洗多档历史**:单档 BookTickBoard 仍按 latest-wins；多档 DepthLevelRing 必须发布每一行，包括重复或倒退 update ID，由严格消费者报告异常。
-3. **广播环必须显式处理消费者进度**:环本身不会背压；缺少共享消费者进度时，快速回放可能套圈。严格实验要求 consumer `lapped=0`，不得用 producer head 假装消费者进度。
+3. **严格快速回放使用独立 sidecar**:普通广播环不背压；启用 `[flow_control]` 后，生产者按 local-time 秒批次公布 depth/trade heads，并等待消费者完成内部 frontier 后 ACK。`target_factor_ts_ns` 只诊断，不得要求所有低频 LID 的 FactorBoard 到达该秒。
 4. **错误分层 + 跳过分类(`core/error.hpp` + `core/skip.hpp`)**:可恢复的**逐行**错误由调用方 **按原因计数跳过、不断流**(`SkipStats` 分 `Malformed/BadTimestamp/BadField/UnknownSymbol/BadNumber/ScaleOverflow`,结束打分类汇总 + 未知符号去重 WARN);不可恢复的**启动期**错误(配置/建段)经 `Result<Error>` 上抛 main 转非零退出。`make_*_record` 返回 `expected<Record, SkipReason>` 把「为什么跳」从构建层带到归账层。新增逻辑沿用这条分界,别让坏行中断回放、也别让坏配置带病启动、别把跳过又折叠回单一计数。
 5. **shm attach 自校验**:`create=false` 连既有段时比对 magic/version/entry_size/capacity/schema_hash(`SchemaDrift` 容忍,其余拒启动)。`create=true` 走 `O_TRUNC` 清零重建(幂等)。
 6. **gconf 是唯一 SHM ABI 权威**:段布局和符号表只来自 git submodule。mdreplay 不复制 ABI；需要新字段时先在 gconf 定义并测试，再同步 gitlink。当前多档输出依赖 `depth_level_ring.h`。

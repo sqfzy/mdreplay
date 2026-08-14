@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <gconf/shm/v2/booktick_board.h>
@@ -23,6 +24,7 @@
 #include "core/fixed.hpp"
 #include "core/merge.hpp"
 #include "core/record.hpp"
+#include "core/replay_flow_control.hpp"
 #include "input/csv.hpp"
 #include "input/discover.hpp"
 #include "input/json.hpp"
@@ -298,6 +300,96 @@ static void test_config() {
     CHECK(s != kNoStart && s > 0 && s % 1'000'000'000LL == 0);
   }
   CHECK(!parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",kind=\"book\"}\noutput={path=\"/s\"}\nstart=\"bad\"")).has_value());  // 坏 datetime
+
+  // flow_control section 可选；存在时 path 必填，延迟和超时使用固定默认值。
+  {
+    const auto c = parse_config(toml::parse(R"(
+      [[replays]]
+      input  = { dir = "depth", kind = "book" }
+      output = { path = "/depth" }
+      [[replays]]
+      input  = { dir = "trade", kind = "trade" }
+      output = { path = "/trade" }
+      [flow_control]
+      path = "/replay_flow"
+    )"));
+    CHECK(c.has_value() && c->flow_control.has_value());
+    CHECK(c->flow_control->path == "/replay_flow");
+    CHECK(c->flow_control->settle_delay_ms == 100);
+    CHECK(c->flow_control->consumer_timeout_ms == 30'000);
+  }
+  CHECK(!parse_config(toml::parse(R"(
+    [[replays]]
+    input={dir="d",kind="book"}
+    output={path="/s"}
+    [flow_control]
+    path=""
+  )")).has_value());
+  CHECK(!parse_config(toml::parse(R"(
+    [[replays]]
+    input={dir="d",kind="book"}
+    output={path="/s"}
+    [flow_control]
+    path="/flow"
+    settle_delay_ms=5001
+  )")).has_value());
+  CHECK(!parse_config(toml::parse(R"(
+    [[replays]]
+    input={dir="d",kind="book"}
+    output={path="/s"}
+    [flow_control]
+    path="/flow"
+    consumer_timeout_ms=0
+  )")).has_value());
+  CHECK(!parse_config(toml::parse(R"(
+    [[replays]]
+    input={dir="d",kind="book"}
+    output={path="/same"}
+    [flow_control]
+    path="/same"
+  )")).has_value());
+}
+
+static void test_replay_flow_control() {
+  using namespace mdreplay;
+  namespace v2 = gconf::shm::v2;
+  CHECK(ceil_factor_second_ns(1'000'000'000) == 1'000'000'000);
+  CHECK(ceil_factor_second_ns(1'000'000'001) == 2'000'000'000);
+
+  v2::ReplayFlowControl control{};
+  v2::seg_stamp<v2::ReplayFlowControl>(control, 1);
+  ReplayFlowRuntime runtime;
+  FlowControlCfg config{
+      .path = "/test_flow",
+      .settle_delay_ms = 100,
+      .consumer_timeout_ms = 100};
+  initialize_replay_flow_runtime(runtime, control, config);
+  const std::uint64_t session = runtime.session_nonce;
+  std::atomic<bool> stop{false};
+  std::jthread consumer([&] {
+    while (control.body.published_generation.load(std::memory_order_acquire)
+           == 0) {
+      std::this_thread::yield();
+    }
+    CHECK(v2::acknowledge_replay_generation(
+        control, session, 1, flow_unix_time_ns()));
+  });
+  CHECK(publish_replay_batch_and_wait(
+      runtime, 12, 34, 5'000'000'000, stop));
+  CHECK(control.body.depth_head.load() == 12);
+  CHECK(control.body.trade_head.load() == 34);
+  CHECK(control.body.target_factor_ts_ns.load() == 5'000'000'000);
+  CHECK(control.body.ack_generation.load() == 1);
+
+  v2::ReplayFlowControl timeout_control{};
+  v2::seg_stamp<v2::ReplayFlowControl>(timeout_control, 1);
+  ReplayFlowRuntime timeout_runtime;
+  config.consumer_timeout_ms = 1;
+  initialize_replay_flow_runtime(timeout_runtime, timeout_control, config);
+  CHECK(!publish_replay_batch_and_wait(
+      timeout_runtime, 1, 1, 1'000'000'000, stop));
+  CHECK(v2::replay_fatal_code(timeout_control)
+        == v2::ReplayFlowFatalCode::ConsumerTimeout);
 }
 
 static void test_e2e() {
@@ -773,6 +865,7 @@ int main() {
   test_init_ts();
   test_merge();
   test_config();
+  test_replay_flow_control();
   test_e2e();
   test_csv_quoting();
   test_skip_reasons();

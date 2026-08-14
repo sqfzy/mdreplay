@@ -44,13 +44,49 @@ struct ReplayCfg {
   std::int64_t end_ns{kNoEnd};      // 本路时间窗止(留空=最晚)
 };
 
+// 可选严格回放 sidecar。section 缺失时普通回放不创建、不等待。
+struct FlowControlCfg {
+  std::string path;
+  int settle_delay_ms{100};
+  int consumer_timeout_ms{30'000};
+};
+
 struct Config {
   double                      realtime{1.0};  // 全局:0~1 播放速率
   std::optional<std::int64_t> init_ts;        // 全局:手动数据原点(epoch ns);缺省=自动锚首个被回放事件
   std::vector<ReplayCfg>      replays;         // [[replays]] —— 至少 1 路
+  std::optional<FlowControlCfg> flow_control;
   std::string                 log_level{"info"};
   int                         progress_sec{5};
 };
+
+[[nodiscard]] inline Result<FlowControlCfg>
+parse_flow_control(const toml::table& table) {
+  FlowControlCfg config;
+  config.path = table["path"].value_or<std::string>("");
+  config.settle_delay_ms = table["settle_delay_ms"].value_or(100);
+  config.consumer_timeout_ms =
+      table["consumer_timeout_ms"].value_or(30'000);
+  if (config.path.empty() || config.path.front() != '/') {
+    spdlog::error(
+        "config: flow_control.path 必填且必须是 '/' 开头的 POSIX SHM 名");
+    return std::unexpected(Error::ConfigInvalid);
+  }
+  if (config.settle_delay_ms < 0 || config.settle_delay_ms > 5'000) {
+    spdlog::error(
+        "config: flow_control.settle_delay_ms={} 不在 [0,5000]",
+        config.settle_delay_ms);
+    return std::unexpected(Error::ConfigInvalid);
+  }
+  if (config.consumer_timeout_ms < 1
+      || config.consumer_timeout_ms > 600'000) {
+    spdlog::error(
+        "config: flow_control.consumer_timeout_ms={} 不在 [1,600000]",
+        config.consumer_timeout_ms);
+    return std::unexpected(Error::ConfigInvalid);
+  }
+  return config;
+}
 
 // "YYYY-MM-DD HH:MM:SS"(UTC)→ epoch ns;空串 → sentinel(无界)。解析失败 → nullopt。
 [[nodiscard]] inline std::optional<std::int64_t> parse_datetime_ns(const std::string& s,
@@ -136,6 +172,17 @@ struct Config {
     cfg.init_ts = **it;
   }
 
+  if (const auto node = tbl["flow_control"]; node) {
+    const auto* flow_table = node.as_table();
+    if (flow_table == nullptr) {
+      spdlog::error("config: [flow_control] 必须是 table");
+      return std::unexpected(Error::ConfigInvalid);
+    }
+    auto flow_control = parse_flow_control(*flow_table);
+    if (!flow_control) return std::unexpected(flow_control.error());
+    cfg.flow_control = std::move(*flow_control);
+  }
+
   // [[replays]]:数组每元素一路。缺失整个数组 / 空数组 → 后面校验拒。
   if (const auto* arr = tbl["replays"].as_array()) {
     for (const auto& node : *arr) {
@@ -179,6 +226,12 @@ struct Config {
       spdlog::error("config: replay#{} start({}) > end({})", i, r.start_ns, r.end_ns);
       return std::unexpected(Error::ConfigInvalid);
     }
+  }
+  if (cfg.flow_control && seen_paths.contains(cfg.flow_control->path)) {
+    spdlog::error(
+        "config: flow_control.path='{}' 与行情输出段重复",
+        cfg.flow_control->path);
+    return std::unexpected(Error::ConfigInvalid);
   }
 
   return cfg;

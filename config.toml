@@ -22,6 +22,13 @@ end    = ""                # 本路时间窗止(留空=最晚),闭区间
 # start  = ""
 # end    = ""
 
+# 严格快速回放可选 sidecar。普通回放不写此 section。
+# 启用时要求恰好一路多档 book + 一路 trade，且两个 output 都 create=true。
+# [flow_control]
+# path = "/shm_replay_flow_control"
+# settle_delay_ms = 100
+# consumer_timeout_ms = 30000
+
 [log]
 level        = "info"      # trace | debug | info | warn | error
 progress_sec = 5
