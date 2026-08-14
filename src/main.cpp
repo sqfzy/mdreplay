@@ -538,7 +538,9 @@ int main(int argc, char** argv) {
       skips,
       flow_runtime ? &*flow_runtime : nullptr,
       flow_heads ? &*flow_heads : nullptr);
-  for (auto& o : opens) o.sink->on_finish();  // 各路去向相关收尾(trade 环绕圈告警等)
+  for (auto& output : opens) {
+    output.sink->on_finish(cfg->flow_control.has_value());
+  }
   if (mdreplay::stop_requested())
     spdlog::warn("收到中断信号,已优雅停止(产出截至中断点有效,下方为截至此刻的汇总)");
   skips.log_summary();  // 流式:回放后一次性交代分原因明细 + 未知符号 WARN

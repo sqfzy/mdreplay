@@ -10,7 +10,9 @@ namespace mdreplay {
 struct Sink {
   virtual ~Sink() = default;
   virtual Result<void> write(const Record&) = 0;
-  virtual void         on_finish() {}  // 回放结束时去向相关收尾(默认无;trade 环用它打绕圈告警)
+  virtual void on_finish(bool flow_control_enabled) {
+    static_cast<void>(flow_control_enabled);
+  }
 };
 
 }  // namespace mdreplay

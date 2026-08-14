@@ -154,7 +154,7 @@ public:
 
   // 回放结束:若有非递增 update_id 被去重丢弃,告警——回放数据每 symbol 的 update_id 本应单调,
   // >0 说明输入 update_id 有重复/倒退(段里少了记录,而 `done` 计数把它们也算了 → 这里补可观测)。
-  void on_finish() override {
+  void on_finish(bool) override {
     if (deduped_ > 0)
       spdlog::warn("book: {} 条 update_id 非递增(≤已记录)被 claim_if_newer 去重、**未写入段**;"
                    "回放 update_id 本应每 symbol 单调,请检查输入是否有重复/倒退序号", deduped_);
@@ -197,7 +197,7 @@ public:
     return {};
   }
 
-  void on_finish() override {
+  void on_finish(bool) override {
     spdlog::info(
         "depth_level: published={} capacity={} head={}",
         published_,
@@ -233,12 +233,19 @@ public:
     return {};
   }
 
-  // 广播环不背压(铁律 3):发布数超过环容量即绕圈覆盖。收尾时告知绕了几圈 + 无损跟上之道。
-  void on_finish() override {
+  // 无流控时累计发布数超过环容量意味着消费者可能被绕圈；逐批 ACK 流控会在
+  // 每个容量内批次后等待消费者，因此累计数可以安全地超过容量。
+  void on_finish(bool flow_control_enabled) override {
     constexpr std::uint64_t cap = gconf::shm::v2::TRADE_RING_CAP;
-    if (published_ > cap)
+    if (published_ > cap && flow_control_enabled) {
+      spdlog::info(
+          "trade: published={} capacity={} with acknowledged flow-control batches",
+          published_,
+          cap);
+    } else if (published_ > cap) {
       spdlog::warn("trade 共发布 {} 条 > 环容量 {} → 广播环绕圈 ~{} 次;realtime=0 全速灌时消费者只拿"
                    "最近一圈(要无损跟上,用 realtime=1.0 真盘节奏)", published_, cap, published_ / cap);
+    }
   }
 
 private:
