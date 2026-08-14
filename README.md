@@ -38,7 +38,9 @@ CSV / JSONL
 - book 仅接受 `1/5/10/15/20` 档。缺档、跳档或 25 档输入直接拒绝，不截断、不补齐。
 - 同一输入源必须按 `local_ns` 非降序；相同时间按源序稳定归并。
 
-CSV 首行是表头，按列名解析。JSONL 每行一个对象，价量必须是字符串；`update_id`、
+CSV 首行是表头，按列名解析。多档 book 可带可选的逐行 `depth` 字段：`depth=0`
+表示订单簿失效事件，固定档位列仍定义该路的 schema 深度；有效行的 `depth` 必须等于
+固定档位列数。JSONL 使用相同语义。JSONL 每行一个对象，价量必须是字符串；`update_id`、
 `trade_id` 可为整数或十进制字符串。坏行按原因计数；未知 symbol、非法 side、非法数值和
 scale 溢出不会静默混入 SHM。
 
@@ -46,8 +48,8 @@ scale 溢出不会静默混入 SHM。
 
 - `BookTickBoard<27>`：每 LID 单槽 BBO；按 `update_id` latest-wins。
 - `DepthLevelRing`：32768 条广播环；多档输入的每个版本均按原顺序发布，不按 `update_id`
-  去重或清洗。`depth` 标记有效档数，未用尾档为零；完整保存 `exch_ns`、`local_ns` 和
-  `update_id`。
+  去重或清洗。`depth=0` 原样发布失效标记，`depth>0` 标记有效档数，未用尾档为零；完整
+  保存 `exch_ns`、`local_ns` 和 `update_id`。
 - `TradeRing`：8192 条广播环；写入 `symbol_lid`、`is_buy_maker`、定点价量、交易所时间、
   延迟 fraction 和交易 `update_id`。
 - create 模式通过 gconf `SegSpec` 一致的 kind、entry size、capacity、schema hash 建段；attach

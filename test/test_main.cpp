@@ -587,6 +587,36 @@ static void test_book_depth5() {
   fs::remove_all(dir);
 }
 
+// depth=0 是订单簿失效事件；固定档位列仍定义输出 ring 的 schema 深度。
+static void test_csv_invalid_depth_marker() {
+  using namespace mdreplay;
+  namespace fs = std::filesystem;
+  const std::string dir = "test_tmp_invalid_depth";
+  const std::string path = dir + "/invalid.book.csv";
+  fs::create_directories(dir);
+  {
+    std::ofstream output(path);
+    output << "ts,local_ns,symbol,update_id,depth";
+    for (std::size_t level = 0; level < 20; ++level) {
+      const std::string suffix = level == 0 ? "" : "_" + std::to_string(level);
+      output << ",bid_px" << suffix << ",bid_qty" << suffix
+             << ",ask_px" << suffix << ",ask_qty" << suffix;
+    }
+    output << "\n1000,1100,SOLUSDT,555,0";
+    for (std::size_t level = 0; level < 20; ++level) output << ",0,0,0,0";
+    output << '\n';
+  }
+
+  SkipStats skips;
+  const auto source = load_csv_source(path, Kind::Book, skips);
+  CHECK(source.has_value() && skips.total() == 0);
+  const Record* record = source.has_value() ? (*source)->peek() : nullptr;
+  CHECK(record && record->depth == 0 && record->schema_depth == 20);
+  CHECK(record && record->ts_ns == 1000 && record->local_ns == 1100);
+  CHECK(record && record->update_id == 555 && record->gid == 19);
+  fs::remove_all(dir);
+}
+
 // init_ts:手动数据原点(对齐到首拍墙钟 now)。构造即定 ts0,早于 ts0 的事件偏移钳到 0;缺省=自动锚首事件。
 static void test_init_ts() {
   using namespace mdreplay;
@@ -814,12 +844,17 @@ static void test_depth_level_ring() {
   }
   CHECK(sink.write(full).has_value());
 
+  const auto invalid_result = make_invalid_book_record(
+      9000, 201, "SOLUSDT", 20, 9100);
+  CHECK(invalid_result.has_value());
+  if (invalid_result) CHECK(sink.write(*invalid_result).has_value());
+
   std::uint64_t tail = 0;
   std::vector<v2::DepthLevelPayload> payloads;
   CHECK(ring->drain(tail, [&](const v2::DepthLevelPayload& payload) {
     payloads.push_back(payload);
   }) == 0);
-  CHECK(payloads.size() == 3 && tail == 3 && sink.published() == 3);
+  CHECK(payloads.size() == 4 && tail == 4 && sink.published() == 4);
   CHECK(payloads[0].exch_ns == 7000 && payloads[0].local_ns == 7100);
   CHECK(payloads[0].update_id == 100 && payloads[0].symbol_lid == 19);
   CHECK(payloads[0].depth == 10 && payloads[0].price_scale == 2);
@@ -829,6 +864,9 @@ static void test_depth_level_ring() {
   CHECK(payloads[2].update_id == 200 && payloads[2].depth == v2::kMaxDepth);
   CHECK(payloads[2].bid_px[19] == 6866 && payloads[2].ask_px[19] == 6905);
   CHECK(payloads[2].bid_qty[19] == 34 && payloads[2].ask_qty[19] == 44);
+  CHECK(payloads[3].update_id == 201);
+  CHECK(payloads[3].depth == v2::kDepthLevelInvalidDepth);
+  CHECK(payloads[3].bid_px[0] == 0 && payloads[3].ask_px[19] == 0);
 }
 
 // 退化文件:只有表头 → 载入成功但空源(不崩);真空文件(无表头)→ CsvSchema。
@@ -871,6 +909,7 @@ int main() {
   test_csv_quoting();
   test_skip_reasons();
   test_book_depth5();
+  test_csv_invalid_depth_marker();
   test_format_auto();
   test_book_l0_to_shm();
   test_depth_level_ring();

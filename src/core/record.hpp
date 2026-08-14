@@ -27,7 +27,8 @@ struct Record {
   Kind          kind{Kind::Book};
   std::uint8_t  price_scale{0};      // 价定点指数(数据天然精度,全档共用)
   std::uint8_t  qty_scale{0};        // 量定点指数(全档共用)
-  std::uint8_t  depth{1};            // book 有效档数(1..kMaxDepth);trade 不用
+  std::uint8_t  depth{1};            // book 有效档数(0=失效标记,1..kMaxDepth=有效);trade 不用
+  std::uint8_t  schema_depth{1};     // 输入固定档位列数；失效行仍保留原 schema 深度
 
   // Book:kind==Book 时有效。[0..depth) 有效,0=最优档。mantissa = 真值 ×10^*scale
   std::array<std::uint32_t, kMaxDepth> bid_px{}, bid_qty{}, ask_px{}, ask_qty{};

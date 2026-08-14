@@ -88,6 +88,7 @@ template <class MarkerFn>
   r.update_id   = update_id;
   r.gid         = *lid;
   r.depth       = static_cast<std::uint8_t>(depth);
+  r.schema_depth = static_cast<std::uint8_t>(depth);
   r.price_scale = *psc;
   r.qty_scale   = *qsc;
   for (std::size_t k = 0; k < depth; ++k) {
@@ -95,6 +96,25 @@ template <class MarkerFn>
     r.bid_qty[k] = qty_out[k];     r.ask_qty[k] = qty_out[depth + k];
   }
   return r;
+}
+
+[[nodiscard]] inline std::expected<Record, SkipReason> make_invalid_book_record(
+    std::int64_t ts, std::uint64_t update_id, std::string_view symbol,
+    std::size_t schema_depth, std::int64_t local_ns = 0) {
+  const auto lid = lid_of(symbol);
+  if (!lid) return std::unexpected(SkipReason::UnknownSymbol);
+  if (!is_supported_depth(schema_depth) || schema_depth == 1) {
+    return std::unexpected(SkipReason::BadField);
+  }
+  Record record;
+  record.kind = Kind::Book;
+  record.ts_ns = ts;
+  record.local_ns = local_ns > 0 ? local_ns : ts;
+  record.update_id = update_id;
+  record.gid = *lid;
+  record.depth = 0;
+  record.schema_depth = static_cast<std::uint8_t>(schema_depth);
+  return record;
 }
 
 [[nodiscard]] inline std::expected<Record, SkipReason> make_trade_record(

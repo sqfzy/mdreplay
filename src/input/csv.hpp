@@ -110,7 +110,8 @@ struct CsvCols {
   std::size_t                        local_ns = SIZE_MAX;
   std::size_t                        side = 0, px = 0, qty = 0;  // trade
   std::size_t                        trade_id = SIZE_MAX;        // trade 成交 ID 列(可选;缺=SIZE_MAX)
-  std::size_t                        depth = 0, update_id = 0;   // book(档数 + 更新序号列)
+  std::size_t                        depth = 0, update_id = 0;   // book schema档数 + 更新序号列
+  std::size_t                        valid_depth = SIZE_MAX;     // book可选 depth 列；0=失效标记
   std::array<std::size_t, kMaxDepth> bid_px{}, bid_qty{}, ask_px{}, ask_qty{};
 };
 
@@ -131,6 +132,7 @@ struct CsvCols {
     const auto uid = idx("update_id");  // book 段 BookTickBoard 需交易所更新序号真值
     if (!uid) return std::unexpected(Error::CsvSchema);
     c.update_id = *uid;
+    if (const auto valid_depth = idx("depth")) c.valid_depth = *valid_depth;
     const auto present = [&](std::size_t k) { return idx("bid_px_" + std::to_string(k)).has_value(); };
     const auto depth   = book_depth_of(present);
     if (!depth) return std::unexpected(Error::BookDepthUnsupported);  // 残缺/>5 档,自描述报错在 load_csv_source
@@ -190,6 +192,26 @@ private:
     if (kind_ == Kind::Book) {
       const auto uid = detail::to_u64(fields_[cols_.update_id]);  // 交易所更新序号(u64,from_chars 拒负数)
       if (!uid) { skips_->add(SkipReason::BadField); return std::nullopt; }
+      if (cols_.valid_depth != SIZE_MAX) {
+        const auto declared_depth = detail::to_u64(fields_[cols_.valid_depth]);
+        if (!declared_depth || *declared_depth > kMaxDepth) {
+          skips_->add(SkipReason::BadField);
+          return std::nullopt;
+        }
+        if (*declared_depth == 0) {
+          rec = make_invalid_book_record(
+              *ts, *uid, sym, cols_.depth, local_ns);
+          if (!rec) {
+            account_build_failure(*skips_, rec.error(), sym);
+            return std::nullopt;
+          }
+          return *rec;
+        }
+        if (*declared_depth != cols_.depth) {
+          skips_->add(SkipReason::BadField);
+          return std::nullopt;
+        }
+      }
       for (std::size_t k = 0; k < cols_.depth; ++k) {
         bpx_[k] = fields_[cols_.bid_px[k]];  bqty_[k] = fields_[cols_.bid_qty[k]];
         apx_[k] = fields_[cols_.ask_px[k]];  aqty_[k] = fields_[cols_.ask_qty[k]];

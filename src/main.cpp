@@ -200,10 +200,10 @@ struct Output {
   for (const auto& s : sources) {
     const mdreplay::Record* r = s->peek();
     if (!r) continue;
-    if (!depth) depth = r->depth;
-    else if (r->depth != *depth) {
+    if (!depth) depth = r->schema_depth;
+    else if (r->schema_depth != *depth) {
       spdlog::error("一路内各源档数不一致(有 {} 档也有 {} 档);单段只容一种档数,拒绝该路"
-                    "(请把不同档数的输入分到不同 [[replays]])", *depth, r->depth);
+                    "(请把不同档数的输入分到不同 [[replays]])", *depth, r->schema_depth);
       return std::nullopt;
     }
   }

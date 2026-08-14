@@ -90,6 +90,21 @@ private:
           upd = uidv.get<std::uint64_t>();  // 数字;非数字类型 → json 异常 → BadField
         }
         const std::size_t depth = *d;
+        if (j.contains("depth")) {
+          const std::uint64_t declared_depth = j.at("depth").get<std::uint64_t>();
+          if (declared_depth == 0) {
+            rec = make_invalid_book_record(ts, upd, sym, depth, local_ns);
+            if (!rec) {
+              account_build_failure(*skips_, rec.error(), sym);
+              return std::nullopt;
+            }
+            return *rec;
+          }
+          if (declared_depth != depth) {
+            skips_->add(SkipReason::BadField);
+            return std::nullopt;
+          }
+        }
         for (std::size_t k = 0; k < depth; ++k) {
           const std::string s = (k == 0) ? "" : "_" + std::to_string(k);
           sbpx_[k]  = j.at("bid_px" + s).get<std::string>();  bpx_[k]  = sbpx_[k];
