@@ -26,7 +26,7 @@ namespace mdreplay {
   return e == Error::ScaleOverflow ? SkipReason::ScaleOverflow : SkipReason::BadNumber;
 }
 
-// 受支持档数集合:{1,5,10,15,20}(20 == kMaxDepth,DepthBoard 段定长上限)。
+// 受支持档数集合:{1,5,10,15,20}(20 == kMaxDepth,DepthLevelPayload 定长上限)。
 [[nodiscard]] inline constexpr bool is_supported_depth(std::size_t d) noexcept {
   return d == 1 || d == 5 || d == 10 || d == 15 || d == 20;
 }

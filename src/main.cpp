@@ -17,7 +17,7 @@
 
 #include <gconf/exchange/binance/bn_fu_lid.h>
 #include <gconf/shm/v2/booktick_board.h>
-#include <gconf/shm/v2/depth_level_board.h>
+#include <gconf/shm/v2/depth_level_ring.h>
 #include <gconf/shm/v2/trade_board.h>
 
 #include "core/clock.hpp"
@@ -146,7 +146,7 @@ struct Output {
   std::unique_ptr<mdreplay::Sink> sink;
 };
 
-// 输出恒为当前 gconf shm:book depth==1 → BookTickBoard<27>，depth>1 → DepthBoard<27>，
+// 输出恒为当前 gconf shm:book depth==1 → BookTickBoard<27>，depth>1 → DepthLevelRing，
 // trade → TradeRing(8192)。
 [[nodiscard]] Result<Output> open_output(const mdreplay::OutputCfg& o, Kind kind, std::size_t depth) {
   if (kind == Kind::Book && depth == 1) {  // BBO:走生产 BookTickBoard,逐字节不变
@@ -155,11 +155,12 @@ struct Output {
     auto* board = reinterpret_cast<mdreplay::ReplayBookTickBoard*>(seg->base());
     return Output{std::move(*seg), std::make_unique<mdreplay::BookSink>(board)};
   }
-  if (kind == Kind::Book) {  // depth>1:走 gconf 多档 DepthBoard,写全 depth 档
-    auto seg = mdreplay::open_segment<mdreplay::ReplayDepthBoard>(o.path, o.create);
+  if (kind == Kind::Book) {  // depth>1:逐条发布完整 depth_level 更新
+    auto seg = mdreplay::open_segment<v2::DepthLevelRing>(o.path, o.create);
     if (!seg) return std::unexpected(seg.error());
-    auto* board = reinterpret_cast<mdreplay::ReplayDepthBoard*>(seg->base());
-    return Output{std::move(*seg), std::make_unique<mdreplay::DepthSink>(board)};
+    auto* ring = reinterpret_cast<v2::DepthLevelRing*>(seg->base());
+    return Output{
+        std::move(*seg), std::make_unique<mdreplay::DepthLevelSink>(ring)};
   }
   auto seg = mdreplay::open_segment<v2::TradeRing>(o.path, o.create);
   if (!seg) return std::unexpected(seg.error());
@@ -167,7 +168,7 @@ struct Output {
   return Output{std::move(*seg), std::make_unique<mdreplay::TradeSink>(ring)};
 }
 
-// 探测输入档数(决定 book 输出段:1=BookTickBoard / >1=DepthBoard)。取首个非空源首条记录档数;
+// 探测输入档数(决定 book 输出段:1=BookTickBoard / >1=DepthLevelRing)。取首个非空源首条记录档数;
 // 一路内各源档数必须一致——不一致即 nullopt(段只有一种档数,WARN-截断会静默丢档,违「绝不截断」)。无记录 → 1。
 [[nodiscard]] std::optional<std::size_t> detect_depth(
     const std::vector<std::unique_ptr<mdreplay::Source>>& sources) {
@@ -243,7 +244,9 @@ void replay(const Config& cfg, std::vector<std::unique_ptr<mdreplay::Source>> so
 // 打印一路装配结果(段类型 + 窗口边界,sentinel 渲染成「最早/最晚」)。
 void log_replay_opened(std::size_t unit, const mdreplay::InputCfg& in, std::size_t n_sources,
                        Kind kind, std::size_t depth, const mdreplay::ReplayCfg& rc) {
-  const char* seg = (kind != Kind::Book) ? "TradeRing" : (depth == 1 ? "BookTickBoard(BBO)" : "DepthBoard(多档)");
+  const char* seg = (kind != Kind::Book)
+      ? "TradeRing"
+      : (depth == 1 ? "BookTickBoard(BBO)" : "DepthLevelRing(多档)");
   const std::string lo = (rc.start_ns == mdreplay::kNoStart) ? "最早" : std::to_string(rc.start_ns);
   const std::string hi = (rc.end_ns == mdreplay::kNoEnd) ? "最晚" : std::to_string(rc.end_ns);
   spdlog::info("replay#{}: input {} {} ({} 源, {} 档) → {} [{}] ({}), window=[{}..{}]", unit, in.format,

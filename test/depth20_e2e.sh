@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 最大档数跨进程 ABI 验证：20 档 CSV → mdreplay → gconf DepthBoard<27>。
+# 最大档数跨进程 ABI 验证：20 档 CSV → mdreplay → gconf DepthLevelRing。
 set -euo pipefail
 
 readonly DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -45,7 +45,7 @@ level = "info"
 EOF
 
 echo "[1/3] mdreplay book(20 档) → $SEG"
-"$BIN" --config "$TMP/config.toml" 2>&1 | grep -E 'DepthBoard|done' >/dev/null \
+"$BIN" --config "$TMP/config.toml" 2>&1 | grep -E 'DepthLevelRing|done' >/dev/null \
   || die "mdreplay 回放失败"
 
 cat > "$TMP/reader.cpp" <<'CPP'
@@ -53,36 +53,37 @@ cat > "$TMP/reader.cpp" <<'CPP'
 #include <cstdio>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <gconf/exchange/binance/bn_fu_lid.h>
-#include <gconf/shm/v2/depth_level_board.h>
+#include <gconf/shm/v2/depth_level_ring.h>
 namespace v2 = gconf::shm::v2;
-using Board = v2::DepthBoard<gconf::sym::bnFu::N_LIDS>;
 static_assert(v2::kMaxDepth == 20);
-static_assert(v2::SegSpec<Board>::capacity == 27);
+static_assert(v2::SegSpec<v2::DepthLevelRing>::capacity == 32768);
 int main(int argc, char** argv) {
   int fd = ::shm_open(argv[1], O_RDONLY, 0);
   if (fd < 0) return 2;
-  auto* board = reinterpret_cast<Board*>(
-      ::mmap(nullptr, sizeof(Board), PROT_READ, MAP_SHARED, fd, 0));
-  if (board == MAP_FAILED) return 2;
-  if (v2::seg_check(board->hdr, v2::SegSpec<Board>::kind,
-                    v2::SegSpec<Board>::entry_size,
-                    v2::SegSpec<Board>::capacity,
-                    v2::SegSpec<Board>::schema_hash) != v2::SegError::Ok) return 1;
-  v2::DepthBoardSlot slot;
-  if (!board->slot[19].read(slot)) return 1;
-  const bool ok = slot.exch_ns == 1782204109601000000LL
-      && slot.local_ns == 1782204109601200000LL
-      && slot.update_id == 301 && slot.symbol_lid == 19 && slot.depth == 20
-      && slot.price_scale == 2 && slot.qty_scale == 0
-      && slot.bid_px[0] == 6885 && slot.ask_px[0] == 6886
-      && slot.bid_px[12] == 6873 && slot.ask_px[12] == 6898
-      && slot.bid_px[19] == 6866 && slot.ask_px[19] == 6905
-      && slot.bid_qty[19] == 34 && slot.ask_qty[19] == 44;
-  std::printf("depth=%u uid=%lu exch=%ld local=%ld L19=%u/%u\n", slot.depth,
-              static_cast<unsigned long>(slot.update_id), static_cast<long>(slot.exch_ns),
-              static_cast<long>(slot.local_ns), slot.bid_px[19], slot.ask_px[19]);
-  return ok ? 0 : 1;
+  auto* ring = reinterpret_cast<v2::DepthLevelRing*>(
+      ::mmap(nullptr, sizeof(v2::DepthLevelRing), PROT_READ, MAP_SHARED, fd, 0));
+  if (ring == MAP_FAILED) return 2;
+  if (v2::seg_check(ring->hdr, v2::SegSpec<v2::DepthLevelRing>::kind,
+                    v2::SegSpec<v2::DepthLevelRing>::entry_size,
+                    v2::SegSpec<v2::DepthLevelRing>::capacity,
+                    v2::SegSpec<v2::DepthLevelRing>::schema_hash) != v2::SegError::Ok) return 1;
+  std::uint64_t tail = 0;
+  int count = 0;
+  bool ok = true;
+  const std::uint64_t expected_uid[] = {300, 301, 299};
+  const auto lapped = ring->drain(tail, [&](const v2::DepthLevelPayload& payload) {
+    if (count >= 3 || payload.update_id != expected_uid[count]
+        || payload.symbol_lid != 19 || payload.depth != 20) ok = false;
+    if (count == 1 && (payload.exch_ns != 1782204109601000000LL
+        || payload.local_ns != 1782204109601200000LL
+        || payload.bid_px[0] != 6885 || payload.ask_px[12] != 6898
+        || payload.bid_px[19] != 6866 || payload.ask_px[19] != 6905
+        || payload.bid_qty[19] != 34 || payload.ask_qty[19] != 44)) ok = false;
+    ++count;
+  });
+  std::printf("depth_level rows=%d tail=%lu lapped=%lu\n", count,
+              static_cast<unsigned long>(tail), static_cast<unsigned long>(lapped));
+  return ok && count == 3 && tail == 3 && lapped == 0 ? 0 : 1;
 }
 CPP
 
@@ -92,4 +93,4 @@ g++ -std=c++23 -O2 -I"$DIR/gconf/include" "$TMP/reader.cpp" -o "$TMP/reader" -lr
 
 echo "[3/3] mmap + schema + L0/L12/L19 核对"
 "$TMP/reader" "$SEG" || die "读回核对失败"
-echo "✅ DepthBoard<27> 20 档 ABI、时间、update_id、L0/L12/L19 全部一致"
+echo "✅ DepthLevelRing 20 档 ABI、原序、时间、update_id、L0/L12/L19 全部一致"

@@ -15,7 +15,7 @@ namespace mdreplay {
 
 enum class Kind : std::uint8_t { Book, Trade };
 
-// book 最大档数与当前 gconf DepthBoard ABI 一致。
+// book 最大档数与当前 gconf DepthLevelPayload ABI 一致。
 inline constexpr std::size_t kMaxDepth = 20;
 
 struct Record {

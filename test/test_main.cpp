@@ -443,7 +443,7 @@ static void test_skip_reasons() {
   fs::remove_all(dir);
 }
 
-// 五档:depth=5 解析全 5 档、csv 往返无损(输出端 depth>1 走 DepthBoard,见 test_depth_board);
+// 五档:depth=5 解析全 5 档、csv 往返无损(输出端 depth>1 走 DepthLevelRing);
 // 档数只认 {1,5,10,15,20}——残缺档(只到 _2)须 BookDepthUnsupported 失败(不截断)。
 static void test_book_depth5() {
   using namespace mdreplay;
@@ -459,7 +459,7 @@ static void test_book_depth5() {
     o << "1000,SOLUSDT,555,68.84,10,68.85,20,68.83,11,68.86,21,68.82,12,68.87,22,"
          "68.81,13,68.88,23,68.80,14,68.89,24\n";
   }
-  // 5 档表头 → 自动识别 depth=5,逐档正确(输入解析全档;输出端走 DepthBoard 写全档)
+  // 5 档表头 → 自动识别 depth=5，逐档正确。
   {
     SkipStats  sk;
     const auto src = load_csv_source(p, Kind::Book, sk);
@@ -685,10 +685,20 @@ static void test_book_depth_of() {
   CHECK(!book_depth_of([](std::size_t k) { return k == 1 || k >= 5; }).has_value());            // 跳档(_2.._4 缺)
 }
 
-// 多档 Record → DepthSink → DepthBoard 写全档 + 读回逐档核对;claim_if_newer 去重(陈旧 update_id 不覆盖)。
-static void test_depth_board() {
+// 多档 Record → DepthLevelSink → DepthLevelRing；每个输入版本都按原顺序保留。
+static void test_depth_level_ring() {
   using namespace mdreplay;
-  namespace v2 = gconf::shm::v2;   // DepthBoard 已迁进 gconf
+  namespace v2 = gconf::shm::v2;
+  auto ring = std::make_unique<v2::DepthLevelRing>();
+  v2::seg_init(
+      ring->hdr,
+      v2::SegSpec<v2::DepthLevelRing>::kind,
+      v2::SegSpec<v2::DepthLevelRing>::entry_size,
+      v2::SegSpec<v2::DepthLevelRing>::capacity,
+      v2::SegSpec<v2::DepthLevelRing>::schema_hash,
+      0);
+  DepthLevelSink sink(ring.get());
+
   Record r;
   r.kind = Kind::Book; r.ts_ns = 7000; r.local_ns = 7100;
   r.update_id = 100; r.gid = 19;
@@ -696,27 +706,13 @@ static void test_depth_board() {
   for (std::size_t k = 0; k < 10; ++k) {  // 10 档:bid 递减、ask 递增,量各异
     r.bid_px[k] = 6884 - k; r.bid_qty[k] = 10 + k; r.ask_px[k] = 6885 + k; r.ask_qty[k] = 20 + k;
   }
-  auto      board = std::make_unique<ReplayDepthBoard>();
-  DepthSink sink(board.get());
   CHECK(sink.write(r).has_value());
 
-  v2::DepthBoardSlot out;
-  CHECK(board->slot[19].read(out));
-  CHECK(out.exch_ns == 7000 && out.local_ns == 7100
-        && out.update_id == 100 && out.symbol_lid == 19 && out.depth == 10);
-  CHECK(out.price_scale == 2 && out.qty_scale == 0);
-  CHECK(out.bid_px[0] == 6884 && out.ask_px[0] == 6885);  // L0
-  CHECK(out.bid_px[9] == 6875 && out.ask_px[9] == 6894);  // 第 10 档
-  CHECK(out.bid_qty[9] == 19 && out.ask_qty[9] == 29);
-  CHECK(out.bid_px[10] == 0 && out.bid_px[19] == 0);      // depth 之外恒 0(定长尾档)
-
-  // claim_if_newer:陈旧 update_id(≤已记录)不覆盖,deduped 计数,段保留旧值
+  // 非递增 update_id 也必须保留；严格消费者负责判定输入质量，回放器不清洗。
   Record stale = r; stale.update_id = 99; stale.bid_px[0] = 9999;
   CHECK(sink.write(stale).has_value());
-  CHECK(sink.deduped() == 1);
-  CHECK(board->slot[19].read(out) && out.update_id == 100 && out.bid_px[0] == 6884);  // 未被陈旧覆盖
 
-  // 满档 depth=20(kMaxDepth):全 20 档写入、逐档读回(更高 update_id 赢、覆盖旧值)
+  // 满档 depth=20(kMaxDepth)。
   Record full;
   full.kind = Kind::Book; full.ts_ns = 8000; full.update_id = 200; full.gid = 19;
   full.price_scale = 2; full.qty_scale = 0; full.depth = v2::kMaxDepth;
@@ -724,11 +720,22 @@ static void test_depth_board() {
     full.bid_px[k] = 6885 - k; full.bid_qty[k] = 15 + k; full.ask_px[k] = 6886 + k; full.ask_qty[k] = 25 + k;
   }
   CHECK(sink.write(full).has_value());
-  CHECK(board->slot[19].read(out));
-  CHECK(out.update_id == 200 && out.depth == v2::kMaxDepth);
-  CHECK(out.bid_px[0]  == 6885 && out.ask_px[0]  == 6886);  // L0
-  CHECK(out.bid_px[19] == 6866 && out.ask_px[19] == 6905);
-  CHECK(out.bid_qty[19] == 34 && out.ask_qty[19] == 44);
+
+  std::uint64_t tail = 0;
+  std::vector<v2::DepthLevelPayload> payloads;
+  CHECK(ring->drain(tail, [&](const v2::DepthLevelPayload& payload) {
+    payloads.push_back(payload);
+  }) == 0);
+  CHECK(payloads.size() == 3 && tail == 3 && sink.published() == 3);
+  CHECK(payloads[0].exch_ns == 7000 && payloads[0].local_ns == 7100);
+  CHECK(payloads[0].update_id == 100 && payloads[0].symbol_lid == 19);
+  CHECK(payloads[0].depth == 10 && payloads[0].price_scale == 2);
+  CHECK(payloads[0].bid_px[0] == 6884 && payloads[0].ask_px[9] == 6894);
+  CHECK(payloads[0].bid_px[10] == 0 && payloads[0].ask_px[19] == 0);
+  CHECK(payloads[1].update_id == 99 && payloads[1].bid_px[0] == 9999);
+  CHECK(payloads[2].update_id == 200 && payloads[2].depth == v2::kMaxDepth);
+  CHECK(payloads[2].bid_px[19] == 6866 && payloads[2].ask_px[19] == 6905);
+  CHECK(payloads[2].bid_qty[19] == 34 && payloads[2].ask_qty[19] == 44);
 }
 
 // 退化文件:只有表头 → 载入成功但空源(不崩);真空文件(无表头)→ CsvSchema。
@@ -772,7 +779,7 @@ int main() {
   test_book_depth5();
   test_format_auto();
   test_book_l0_to_shm();
-  test_depth_board();
+  test_depth_level_ring();
   test_json_depth5();
   test_overflow_and_badvalue();
   if (g_fail == 0) std::printf("all tests passed\n");

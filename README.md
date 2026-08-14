@@ -10,11 +10,11 @@ CSV / JSONL
 按 local_ns 全局稳定归并 → pacing / per-replay 窗口 → 按 unit 路由
     │
     ├── 1 档 book  ──▶ BookTickBoard<27>
-    ├── 5/10/15/20 档 book ──▶ DepthBoard<27>
+    ├── 5/10/15/20 档 book ──▶ DepthLevelRing（capacity=32768）
     └── trade ──▶ TradeRing（capacity=8192）
 ```
 
-当前 ABI 由子模块 `gconf/` 固定；本分支适配提交 `6b4d9ea`。所有 board 的 `symbol_lid`
+当前 ABI 由子模块 `gconf/` 固定。所有行情 payload 的 `symbol_lid`
 使用 `gconf::sym::bnFu` 的 27 币 LID。
 
 ## 时间与字段契约
@@ -30,7 +30,7 @@ CSV / JSONL
 - `ts` 是交易所时间，单位 ns；原样写入 SHM 的 `exch_ns`。
 - `local_ns` 是原始本地接收/SHM 时间，单位 ns；用于跨路归并、时间窗和 pacing。
   省略时退化为 `ts`，严格 replay 应始终提供。
-- DepthBoard 原样保存 `local_ns`；BookTickBoard/TradeRing 保存饱和后的
+- DepthLevelRing 原样保存 `local_ns`；BookTickBoard/TradeRing 保存饱和后的
   `local_ns-ts` 到 `shm_T_ns_frac` / `shm_t_ns_frac`。
 - `symbol` 接受 `SOLUSDT` 或 `SOL`，仅支持 gconf 的 Binance Futures 27 币 LID。
 - trade `side` 写入 `is_buy_maker`，固定为 `0/1`；`trade_id` 写入 TradePayload `update_id`。
@@ -45,8 +45,9 @@ scale 溢出不会静默混入 SHM。
 ## SHM 输出语义
 
 - `BookTickBoard<27>`：每 LID 单槽 BBO；按 `update_id` latest-wins。
-- `DepthBoard<27>`：固定 20 档容量，`depth` 标记当前有效档数，未用尾档为零；完整保存
-  `exch_ns`、`local_ns` 和 `update_id`。
+- `DepthLevelRing`：32768 条广播环；多档输入的每个版本均按原顺序发布，不按 `update_id`
+  去重或清洗。`depth` 标记有效档数，未用尾档为零；完整保存 `exch_ns`、`local_ns` 和
+  `update_id`。
 - `TradeRing`：8192 条广播环；写入 `symbol_lid`、`is_buy_maker`、定点价量、交易所时间、
   延迟 fraction 和交易 `update_id`。
 - create 模式通过 gconf `SegSpec` 一致的 kind、entry size、capacity、schema hash 建段；attach
@@ -54,8 +55,9 @@ scale 溢出不会静默混入 SHM。
 - replay 段是被动制品，不提供 owner heartbeat；段头时间和 creator pid 归零，以保持
   `realtime=0` 下逐字节可复现。
 
-TradeRing 不背压。若全速回放超过消费者吞吐，环会覆盖旧 entry；严格验证应使用消费者能跟上
-的 `realtime`，并要求消费端 `lapped=0`。
+广播环不会自行背压。若回放超过消费者吞吐，环会覆盖旧 entry；严格验证必须要求消费端
+`lapped=0`。DepthLevelRing 的消费者进度背压需要对应 gconf ABI 提供共享进度，不能用生产者
+`head` 猜测消费者位置。
 
 ## 配置契约
 
@@ -118,13 +120,14 @@ bash test/repro_e2e.sh
 ./build/linux/x86_64/release/mdreplay --config config.toml
 ```
 
-E2E 独立 mmap gconf 段，验证模板 board ABI、20 档尾边界、TradeRing 8192、exchange/local
+E2E 独立 mmap gconf 段，验证 DepthLevelRing ABI、20 档尾边界、TradeRing 8192、exchange/local
 时间字段、LID、side、交易 ID、归并顺序与段头 schema。
 
 ## 运行约束
 
 - 每个源只保留一行，峰值内存不随文件长度增长；文件句柄数随文件数线性增长。
 - `SIGINT/SIGTERM` 在记录边界停止并输出汇总。
-- `claim_if_newer` 拒绝非递增 book update ID，并在结束日志报告 `deduped`。
+- 单档 BookTickBoard 仍按 `claim_if_newer` 拒绝非递增 update ID；多档 DepthLevelRing 不清洗，
+  每条输入均发布。
 - `realtime=0` 不做墙钟等待，但仍按 `local_ns` 稳定归并；用于生成确定性制品，不保证实时消费者
   能无损跟上 TradeRing。

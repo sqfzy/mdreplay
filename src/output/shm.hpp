@@ -1,8 +1,9 @@
 #pragma once
 // shm.hpp — 输出去向之一:gconf v2 共享内存段。
 //   ShmSegment  POSIX shm_open/ftruncate/mmap 的 RAII 封装 + 建段写头 / 连段自校验。
-//   BookSink    Book Record → Board.slot[lid].write(BBO, latest-wins;单写直接写)。
-//   TradeSink   Trade Record → TradeRing.publish(无损广播,fetch_add + seqlock)。
+//   BookSink       Book Record → Board.slot[lid].write(BBO, latest-wins)。
+//   DepthLevelSink 多档 Book Record → DepthLevelRing.publish(逐条完整发布)。
+//   TradeSink      Trade Record → TradeRing.publish(fetch_add + seqlock)。
 //
 // create=true:O_TRUNC 清零重建(幂等可复现)→ seg_init 写段头(zeroed 内存即各段初始态)。
 // create=false:attach → seg_check;BadMagic/BadVersion/AbiMismatch → SegMismatch,SchemaDrift 容忍。
@@ -22,6 +23,7 @@
 
 #include <gconf/shm/v2/booktick_board.h>
 #include <gconf/shm/v2/depth_level_board.h>
+#include <gconf/shm/v2/depth_level_ring.h>
 #include <gconf/shm/v2/seg_header.h>
 #include <gconf/shm/v2/trade_board.h>
 #include <gconf/exchange/binance/bn_fu_lid.h>
@@ -29,7 +31,7 @@
 #include "core/error.hpp"
 #include "core/record.hpp"
 static_assert(mdreplay::kMaxDepth == gconf::shm::v2::kMaxDepth,
-              "Record 档数上限须与 gconf DepthBoard 段一致(DepthSink 按 Record.data() 全档拷进段)");
+              "Record 档数上限须与 gconf DepthLevelRing payload 一致");
 static_assert(gconf::sym::bnFu::N_LIDS == 27);
 static_assert(gconf::shm::v2::TRADE_RING_CAP == 8192);
 static_assert(sizeof(gconf::shm::v2::TradePayload) == 56);
@@ -40,10 +42,10 @@ namespace mdreplay {
 
 using ReplayBookTickBoard = gconf::shm::v2::BookTickBoard<
     gconf::sym::bnFu::N_LIDS>;
-using ReplayDepthBoard = gconf::shm::v2::DepthBoard<
-    gconf::sym::bnFu::N_LIDS>;
 static_assert(gconf::shm::v2::SegSpec<ReplayBookTickBoard>::capacity == 27);
-static_assert(gconf::shm::v2::SegSpec<ReplayDepthBoard>::capacity == 27);
+static_assert(gconf::shm::v2::DepthLevelRing::CAP == 32768);
+static_assert(sizeof(gconf::shm::v2::DepthLevelPayload) == 352);
+static_assert(sizeof(gconf::shm::v2::DepthLevelEntry) == 384);
 
 [[nodiscard]] inline std::uint32_t latency_fraction_ns(
     std::int64_t exchange_ns, std::int64_t local_ns) noexcept {
@@ -165,33 +167,51 @@ private:
   std::uint64_t        deduped_{0};
 };
 
-// 多档 Record → DepthBoard.slot[lid] 写全档(depth>1 时用;depth==1 仍走 BookSink/BookTickBoard)。
-// 与 BookSink 同套 claim_if_newer(update_id) 去重语义,只是写全 depth 档而非截断 L0。
-class DepthSink : public Sink {
+[[nodiscard]] inline gconf::shm::v2::DepthLevelPayload
+make_depth_level_payload(const Record& record) noexcept {
+  gconf::shm::v2::DepthLevelPayload payload{};
+  payload.exch_ns = record.ts_ns;
+  payload.local_ns = record.local_ns;
+  payload.update_id = record.update_id;
+  payload.symbol_lid = record.gid;
+  payload.price_scale = record.price_scale;
+  payload.qty_scale = record.qty_scale;
+  payload.depth = record.depth;
+  std::copy_n(record.bid_px.begin(), record.depth, payload.bid_px);
+  std::copy_n(record.bid_qty.begin(), record.depth, payload.bid_qty);
+  std::copy_n(record.ask_px.begin(), record.depth, payload.ask_px);
+  std::copy_n(record.ask_qty.begin(), record.depth, payload.ask_qty);
+  return payload;
+}
+
+// 多档 Record → DepthLevelRing，完整保留输入顺序与每个版本。depth==1 仍走
+// BookSink/BookTickBoard；多档路径不按 update_id 去重，异常序号由下游严格审计。
+class DepthLevelSink : public Sink {
 public:
-  explicit DepthSink(ReplayDepthBoard* board) : board_(board) {}
+  explicit DepthLevelSink(gconf::shm::v2::DepthLevelRing* ring)
+      : ring_(ring) {}
+
   Result<void> write(const Record& r) override {
-    std::uint64_t replaced_old = 0;  // claim_if_newer 出参:单写者回放用不到
-    if (board_->claim_if_newer(r.gid, r.update_id, replaced_old))  // r.gid 即 LID
-      board_->slot[r.gid].write(r.ts_ns, r.local_ns, r.update_id, r.gid, r.price_scale, r.qty_scale,
-                                r.depth, r.bid_px.data(), r.bid_qty.data(), r.ask_px.data(), r.ask_qty.data());
-    else
-      ++deduped_;  // update_id 非递增 → 未写段(同 BookSink 语义)
+    ring_->publish(make_depth_level_payload(r));
+    ++published_;
     return {};
   }
 
-  // 同 BookSink:去重数 >0 即告警(clean 回放恒 0,>0 = 输入 update_id 有重复/倒退)。
   void on_finish() override {
-    if (deduped_ > 0)
-      spdlog::warn("depth: {} 条 update_id 非递增(≤已记录)被 claim_if_newer 去重、**未写入段**;"
-                   "回放 update_id 本应每 symbol 单调,请检查输入是否有重复/倒退序号", deduped_);
+    spdlog::info(
+        "depth_level: published={} capacity={} head={}",
+        published_,
+        gconf::shm::v2::DepthLevelRing::CAP,
+        ring_->head.load(std::memory_order_acquire));
   }
 
-  [[nodiscard]] std::uint64_t deduped() const noexcept { return deduped_; }
+  [[nodiscard]] std::uint64_t published() const noexcept {
+    return published_;
+  }
 
 private:
-  ReplayDepthBoard* board_;
-  std::uint64_t deduped_{0};
+  gconf::shm::v2::DepthLevelRing* ring_;
+  std::uint64_t published_{0};
 };
 
 class TradeSink : public Sink {
