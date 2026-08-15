@@ -156,9 +156,34 @@ struct Output {
   bool created{false};
 };
 
-// 输出恒为当前 gconf shm:book depth==1 → BookTickBoard<27>，depth>1 → DepthLevelRing，
-// trade → TradeRing(8192)。
+// auto: book depth==1 → BookTickBoard，2..20 → DepthLevelRing，25 → reconstructed ring。
+// reconstructed_depth: book depth10/20/25 → reconstructed ring。trade → TradeRing。
 [[nodiscard]] Result<Output> open_output(const mdreplay::OutputCfg& o, Kind kind, std::size_t depth) {
+  const bool reconstructed = kind == Kind::Book
+      && (o.type == "reconstructed_depth"
+          || (o.type == "auto"
+              && depth == v2::RECONSTRUCTED_DEPTH_LEVELS));
+  if (reconstructed) {
+    if (depth != 10
+        && depth != 20
+        && depth != v2::RECONSTRUCTED_DEPTH_LEVELS) {
+      spdlog::error(
+          "output.type=reconstructed_depth 只接受 depth=10/20/25，实际 depth={}",
+          depth);
+      return std::unexpected(mdreplay::Error::ConfigInvalid);
+    }
+    auto seg = mdreplay::open_segment<v2::ReconstructedDepthLevelRing>(
+        o.path, o.create);
+    if (!seg) return std::unexpected(seg.error());
+    auto* ring = reinterpret_cast<v2::ReconstructedDepthLevelRing*>(
+        seg->base());
+    return Output{
+        std::move(*seg),
+        std::make_unique<mdreplay::ReconstructedDepthSink>(ring),
+        Output::Role::DepthLevel,
+        &ring->head,
+        o.create};
+  }
   if (kind == Kind::Book && depth == 1) {  // BBO:走生产 BookTickBoard,逐字节不变
     auto seg = mdreplay::open_segment<mdreplay::ReplayBookTickBoard>(o.path, o.create);
     if (!seg) return std::unexpected(seg.error());
@@ -170,7 +195,11 @@ struct Output {
         nullptr,
         o.create};
   }
-  if (kind == Kind::Book) {  // depth>1:逐条发布完整 depth_level 更新
+  if (kind == Kind::Book) {  // depth2..20:逐条发布生产 depth_level 更新
+    if (depth > v2::kMaxDepth) {
+      spdlog::error("auto book depth={} 没有匹配的输出 ABI", depth);
+      return std::unexpected(mdreplay::Error::ConfigInvalid);
+    }
     auto seg = mdreplay::open_segment<v2::DepthLevelRing>(o.path, o.create);
     if (!seg) return std::unexpected(seg.error());
     auto* ring = reinterpret_cast<v2::DepthLevelRing*>(seg->base());
@@ -417,7 +446,12 @@ void log_replay_opened(std::size_t unit, const mdreplay::InputCfg& in, std::size
                        Kind kind, std::size_t depth, const mdreplay::ReplayCfg& rc) {
   const char* seg = (kind != Kind::Book)
       ? "TradeRing"
-      : (depth == 1 ? "BookTickBoard(BBO)" : "DepthLevelRing(多档)");
+      : ((rc.output.type == "reconstructed_depth"
+          || depth == v2::RECONSTRUCTED_DEPTH_LEVELS)
+             ? "ReconstructedDepthLevelRing(10/20/25档)"
+             : (depth == 1
+                    ? "BookTickBoard(BBO)"
+                    : "DepthLevelRing(2..20档)"));
   const std::string lo = (rc.start_ns == mdreplay::kNoStart) ? "最早" : std::to_string(rc.start_ns);
   const std::string hi = (rc.end_ns == mdreplay::kNoEnd) ? "最晚" : std::to_string(rc.end_ns);
   spdlog::info("replay#{}: input {} {} ({} 源, {} 档) → {} [{}] ({}), window=[{}..{}]", unit, in.format,

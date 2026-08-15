@@ -260,6 +260,7 @@ static void test_config() {
     CHECK(c->replays.size() == 1);
     CHECK(c->replays[0].input.dir == "d" && c->replays[0].input.kind == "trade");
     CHECK(c->replays[0].output.path == "/s");
+    CHECK(c->replays[0].output.type == "auto");
     CHECK(c->replays[0].start_ns == kNoStart && c->replays[0].end_ns == kNoEnd);  // 空窗口 → 无界
     CHECK(!c->init_ts);  // 没配 init_ts → 自动
   }
@@ -286,6 +287,9 @@ static void test_config() {
   CHECK(!parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",kind=\"book\"}\noutput={path=\"/s\"}\nstart=\"2026-06-23 02:00:00\"\nend=\"2026-06-23 01:00:00\"")).has_value());  // start>end
   CHECK(!parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",format=\"parquet\",kind=\"book\"}\noutput={path=\"/s\"}")).has_value());  // 坏 format
   CHECK(parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",format=\"auto\",kind=\"book\"}\noutput={path=\"/s\"}")).has_value());      // auto 受支持
+  CHECK(parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",kind=\"book\"}\noutput={path=\"/s\",type=\"reconstructed_depth\"}")).has_value());
+  CHECK(!parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",kind=\"trade\"}\noutput={path=\"/s\",type=\"reconstructed_depth\"}")).has_value());
+  CHECK(!parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",kind=\"book\"}\noutput={path=\"/s\",type=\"guessed\"}")).has_value());
   CHECK(parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",kind=\"book\"}\noutput={path=\"/s\"}\nstart=\"2026-06-23 01:00:00\"\nend=\"2026-06-23 01:00:00\"")).has_value());  // start==end 单点窗放行
   // per-replay datetime 窗口 → 整秒 ns
   {
@@ -537,7 +541,7 @@ static void test_skip_reasons() {
 }
 
 // 五档:depth=5 解析全 5 档、csv 往返无损(输出端 depth>1 走 DepthLevelRing);
-// 档数只认 {1,5,10,15,20}——残缺档(只到 _2)须 BookDepthUnsupported 失败(不截断)。
+// 档数只认 {1,5,10,15,20,25}——残缺档(只到 _2)须 BookDepthUnsupported 失败(不截断)。
 static void test_book_depth5() {
   using namespace mdreplay;
   namespace fs = std::filesystem;
@@ -760,7 +764,7 @@ static void test_overflow_and_badvalue() {
   fs::remove_all(dir);
 }
 
-// book_depth_of:档数判定唯一真相源,纯逻辑穷举({1,5,10,15,20} 受支持 / 残缺 / 中缺 / 越界)。
+// book_depth_of:档数判定唯一真相源,纯逻辑穷举({1,5,10,15,20,25} 受支持 / 残缺 / 中缺 / 越界)。
 static void test_book_depth_of() {
   using namespace mdreplay;
   const auto upto = [](std::size_t hi) { return [hi](std::size_t k) { return k >= 1 && k <= hi; }; };
@@ -770,10 +774,11 @@ static void test_book_depth_of() {
   CHECK(book_depth_of(upto(9))  == std::optional<std::size_t>{10});   // _1.._9 → 10
   CHECK(book_depth_of(upto(14)) == std::optional<std::size_t>{15});   // _1.._14 → 15
   CHECK(book_depth_of(upto(19)) == std::optional<std::size_t>{20});   // _1.._19 → 20
+  CHECK(book_depth_of(upto(24)) == std::optional<std::size_t>{25});   // _1.._24 → 25
   // 不受支持/畸形:全拒(不截断)
   CHECK(!book_depth_of(upto(2)).has_value());   // 6 档?实为 depth=3 ∉ 集 → 拒(残缺到_2)
   CHECK(!book_depth_of(upto(5)).has_value());   // depth=6 ∉ 集
-  CHECK(!book_depth_of(upto(24)).has_value());  // depth=25 > kMaxDepth → 拒
+  CHECK(!book_depth_of(upto(25)).has_value());  // depth=26 不受支持 → 拒
   CHECK(!book_depth_of([](std::size_t k) { return k == 1 || k == 3 || k == 4; }).has_value());  // 中缺_2
   CHECK(!book_depth_of([](std::size_t k) { return k == 1 || k >= 5; }).has_value());            // 跳档(_2.._4 缺)
 }
@@ -831,6 +836,72 @@ static void test_depth_level_ring() {
   CHECK(payloads[2].bid_qty[19] == 34 && payloads[2].ask_qty[19] == 44);
 }
 
+static void test_reconstructed_depth_ring() {
+  using namespace mdreplay;
+  namespace v2 = gconf::shm::v2;
+  auto ring = std::make_unique<v2::ReconstructedDepthLevelRing>();
+  v2::seg_init(
+      ring->hdr,
+      v2::SegSpec<v2::ReconstructedDepthLevelRing>::kind,
+      v2::SegSpec<v2::ReconstructedDepthLevelRing>::entry_size,
+      v2::SegSpec<v2::ReconstructedDepthLevelRing>::capacity,
+      v2::SegSpec<v2::ReconstructedDepthLevelRing>::schema_hash,
+      0);
+  ReconstructedDepthSink sink(ring.get());
+
+  Record replay10;
+  replay10.kind = Kind::Book;
+  replay10.ts_ns = 9'000;
+  replay10.local_ns = 9'100;
+  replay10.update_id = 300;
+  replay10.gid = 19;
+  replay10.depth = 10;
+  replay10.price_scale = 2;
+  replay10.qty_scale = 1;
+  for (std::size_t level = 0; level < replay10.depth; ++level) {
+    replay10.bid_px[level] = static_cast<std::uint32_t>(7'000 - level);
+    replay10.ask_px[level] = static_cast<std::uint32_t>(7'001 + level);
+    replay10.bid_qty[level] = static_cast<std::uint32_t>(100 + level);
+    replay10.ask_qty[level] = static_cast<std::uint32_t>(200 + level);
+  }
+  CHECK(sink.write(replay10).has_value());
+
+  Record replay20 = replay10;
+  replay20.update_id = 301;
+  replay20.depth = 20;
+  for (std::size_t level = 10; level < replay20.depth; ++level) {
+    replay20.bid_px[level] = static_cast<std::uint32_t>(7'000 - level);
+    replay20.ask_px[level] = static_cast<std::uint32_t>(7'001 + level);
+    replay20.bid_qty[level] = static_cast<std::uint32_t>(100 + level);
+    replay20.ask_qty[level] = static_cast<std::uint32_t>(200 + level);
+  }
+  CHECK(sink.write(replay20).has_value());
+
+  Record book25 = replay20;
+  book25.update_id = 302;
+  book25.depth = 25;
+  for (std::size_t level = 20; level < book25.depth; ++level) {
+    book25.bid_px[level] = static_cast<std::uint32_t>(7'000 - level);
+    book25.ask_px[level] = static_cast<std::uint32_t>(7'001 + level);
+    book25.bid_qty[level] = static_cast<std::uint32_t>(100 + level);
+    book25.ask_qty[level] = static_cast<std::uint32_t>(200 + level);
+  }
+  CHECK(sink.write(book25).has_value());
+
+  std::uint64_t tail = 0;
+  std::vector<v2::ReconstructedDepthLevelPayload> payloads;
+  CHECK(ring->drain(
+      tail,
+      [&](const v2::ReconstructedDepthLevelPayload& payload) {
+        payloads.push_back(payload);
+      }) == 0);
+  CHECK(payloads.size() == 3);
+  CHECK(payloads[0].depth == 10 && payloads[0].bid_px[10] == 0);
+  CHECK(payloads[1].depth == 20 && payloads[1].bid_px[20] == 0);
+  CHECK(payloads[2].depth == 25 && payloads[2].bid_px[24] == 6'976);
+  CHECK(payloads[2].ask_qty[24] == 224);
+}
+
 // 退化文件:只有表头 → 载入成功但空源(不崩);真空文件(无表头)→ CsvSchema。
 static void test_degenerate_files() {
   using namespace mdreplay;
@@ -874,6 +945,7 @@ int main() {
   test_format_auto();
   test_book_l0_to_shm();
   test_depth_level_ring();
+  test_reconstructed_depth_ring();
   test_json_depth5();
   test_overflow_and_badvalue();
   if (g_fail == 0) std::printf("all tests passed\n");

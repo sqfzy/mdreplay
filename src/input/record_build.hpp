@@ -26,12 +26,12 @@ namespace mdreplay {
   return e == Error::ScaleOverflow ? SkipReason::ScaleOverflow : SkipReason::BadNumber;
 }
 
-// 受支持档数集合:{1,5,10,15,20}(20 == kMaxDepth,DepthLevelPayload 定长上限)。
+// 受支持档数集合:{1,5,10,15,20,25}。
 [[nodiscard]] inline constexpr bool is_supported_depth(std::size_t d) noexcept {
-  return d == 1 || d == 5 || d == 10 || d == 15 || d == 20;
+  return d == 1 || d == 5 || d == 10 || d == 15 || d == 20 || d == 25;
 }
 
-// book 档数判定(唯一真相源,csv 表头与 json 每行键共用):只接受 {1,5,10,15,20},残缺/跳档/越界 → nullopt。
+// book 档数判定(唯一真相源,csv 表头与 json 每行键共用):只接受 {1,5,10,15,20,25},残缺/跳档/越界 → nullopt。
 // marker(k) 报第 k 档(_k 后缀,k≥1)是否存在;level0 无后缀恒在。
 // 规则:从 _1 起连续存在到 _(depth-1)、且 _depth 起再无任何档 → depth 档(含 level0);否则拒(不截断)。
 //   无任何 _k → 1 档(BBO);_1.._4 齐且无更高 → 5 档;_1.._9 → 10;_1.._14 → 15;_1.._19 → 20。

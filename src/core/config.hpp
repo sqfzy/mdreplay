@@ -34,6 +34,7 @@ struct InputCfg {
 struct OutputCfg {
   std::string path;          // shm 段名(/开头)
   bool        create{true};  // 建段(O_TRUNC 幂等)or attach
+  std::string type{"auto"}; // auto | reconstructed_depth
 };
 
 // 一路回放单元:input → output,带本路独立时间窗(per-replay)。多路共享顶层 realtime/init_ts 一条时钟。
@@ -150,7 +151,8 @@ parse_flow_control(const toml::table& table) {
                       (*in_t)["dir"].value_or<std::string>(""),
                       (*in_t)["kind"].value_or<std::string>("book")};
   r.output = OutputCfg{(*out_t)["path"].value_or<std::string>(""),
-                       (*out_t)["create"].value_or(true)};
+                       (*out_t)["create"].value_or(true),
+                       (*out_t)["type"].value_or<std::string>("auto")};
 
   const auto start = parse_datetime_ns(e["start"].value_or<std::string>(""), kNoStart);
   const auto end   = parse_datetime_ns(e["end"].value_or<std::string>(""), kNoEnd);
@@ -216,6 +218,19 @@ parse_flow_control(const toml::table& table) {
     }
     if (r.output.path.empty()) {  // 段名必填
       spdlog::error("config: replay#{} output.path 为空(shm 段名必填)", i);
+      return std::unexpected(Error::ConfigInvalid);
+    }
+    if (r.output.type != "auto"
+        && r.output.type != "reconstructed_depth") {
+      spdlog::error(
+          "config: replay#{} output.type='{}' 非 auto/reconstructed_depth",
+          i, r.output.type);
+      return std::unexpected(Error::ConfigInvalid);
+    }
+    if (r.input.kind != "book"
+        && r.output.type == "reconstructed_depth") {
+      spdlog::error(
+          "config: replay#{} reconstructed_depth 只接受 book 输入", i);
       return std::unexpected(Error::ConfigInvalid);
     }
     if (!seen_paths.insert(r.output.path).second) {  // 段名两两不同,防多路互覆盖同段

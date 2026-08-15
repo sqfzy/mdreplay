@@ -72,6 +72,7 @@ scale 溢出不会静默混入 SHM。
 | `replays[].input.kind` | string / `book` | `book/trade` | TOML | 每路行情角色不同 |
 | `replays[].output.path` | string / 无 | 唯一 POSIX SHM 名 | TOML | 隔离实验必须换段名 |
 | `replays[].output.create` | bool / `true` | bool | TOML | 新建或 attach 取决于编排方式 |
+| `replays[].output.type` | string / `auto` | `auto/reconstructed_depth` | TOML | 重建Top25 ring与普通多档ring使用不同ABI |
 | `replays[].start/end` | UTC datetime / 无界 | `start<=end` | TOML | 目标回放窗口随实验变化 |
 | `flow_control.path` | string / 无 | POSIX SHM 名 | TOML | 严格实验必须使用隔离 sidecar |
 | `flow_control.settle_delay_ms` | int / `100` | `0..5000` | TOML | local-time 批次需覆盖封桶等待 |
@@ -86,7 +87,7 @@ realtime = 0.1
 
 [[replays]]
 input  = { format = "csv", dir = "/data/depth", kind = "book" }
-output = { path = "/shm_replay_bn_swap_depth", create = true }
+output = { path = "/shm_replay_bn_swap_depth", create = true, type = "reconstructed_depth" }
 start  = "2026-08-12 15:47:12"
 end    = "2026-08-12 22:00:05"
 
@@ -106,6 +107,12 @@ progress_sec = 5
 
 一个进程中的所有 `[[replays]]` 共用一条 replay 时钟，各自写独立 SHM。输出段名重复、
 输入类型非法或窗口反转都会在启动期失败。
+
+`output.type="auto"` 根据输入档数选择输出：1档使用`BookTickBoard`，2–20档使用
+`DepthLevelRing`，25档使用`ReconstructedDepthLevelRing`。显式
+`output.type="reconstructed_depth"`接受10、20或25档book：25档输入完整发布；
+当前TFRAW03的10档输入写入同一25档容量ABI并保留`depth=10`，另兼容
+`depth=20`，不会伪造未提供的更深档位。
 
 `[flow_control]` 整个 section 可选；缺失时行为与普通回放相同。启用时固定要求恰好一个
 `DepthLevelRing` 输出和一个 `TradeRing` 输出，且两者均 `create=true`。mdreplay 按 `local_ns`

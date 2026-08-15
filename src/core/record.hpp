@@ -15,8 +15,8 @@ namespace mdreplay {
 
 enum class Kind : std::uint8_t { Book, Trade };
 
-// book 最大档数与当前 gconf DepthLevelPayload ABI 一致。
-inline constexpr std::size_t kMaxDepth = 20;
+// book 最大档数覆盖 reconstructed Top25 ABI；普通 DepthLevelRing 仍只接受20档及以下。
+inline constexpr std::size_t kMaxDepth = 25;
 
 struct Record {
   std::int64_t  ts_ns{0};            // 交易所时间戳，写入 gconf exch_ns

@@ -2,7 +2,8 @@
 // shm.hpp — 输出去向之一:gconf v2 共享内存段。
 //   ShmSegment  POSIX shm_open/ftruncate/mmap 的 RAII 封装 + 建段写头 / 连段自校验。
 //   BookSink       Book Record → Board.slot[lid].write(BBO, latest-wins)。
-//   DepthLevelSink 多档 Book Record → DepthLevelRing.publish(逐条完整发布)。
+//   DepthLevelSink 多档(≤20) Book Record → DepthLevelRing.publish。
+//   ReconstructedDepthSink 10/20/25档 Book Record → reconstructed Top25 ring。
 //   TradeSink      Trade Record → TradeRing.publish(fetch_add + seqlock)。
 //
 // create=true:O_TRUNC 清零重建(幂等可复现)→ seg_init 写段头(zeroed 内存即各段初始态)。
@@ -24,14 +25,15 @@
 #include <gconf/shm/v2/booktick_board.h>
 #include <gconf/shm/v2/depth_level_board.h>
 #include <gconf/shm/v2/depth_level_ring.h>
+#include <gconf/shm/v2/reconstructed_depth_level_ring.h>
 #include <gconf/shm/v2/seg_header.h>
 #include <gconf/shm/v2/trade_board.h>
 #include <gconf/exchange/binance/bn_fu_lid.h>
 
 #include "core/error.hpp"
 #include "core/record.hpp"
-static_assert(mdreplay::kMaxDepth == gconf::shm::v2::kMaxDepth,
-              "Record 档数上限须与 gconf DepthLevelRing payload 一致");
+static_assert(mdreplay::kMaxDepth == gconf::shm::v2::RECONSTRUCTED_DEPTH_LEVELS);
+static_assert(mdreplay::kMaxDepth >= gconf::shm::v2::kMaxDepth);
 static_assert(gconf::sym::bnFu::N_LIDS == 27);
 static_assert(gconf::shm::v2::TRADE_RING_CAP == 8192);
 static_assert(sizeof(gconf::shm::v2::TradePayload) == 56);
@@ -46,6 +48,9 @@ static_assert(gconf::shm::v2::SegSpec<ReplayBookTickBoard>::capacity == 27);
 static_assert(gconf::shm::v2::DepthLevelRing::CAP == 32768);
 static_assert(sizeof(gconf::shm::v2::DepthLevelPayload) == 352);
 static_assert(sizeof(gconf::shm::v2::DepthLevelEntry) == 384);
+static_assert(gconf::shm::v2::ReconstructedDepthLevelRing::CAP == 32768);
+static_assert(sizeof(gconf::shm::v2::ReconstructedDepthLevelPayload) == 432);
+static_assert(sizeof(gconf::shm::v2::ReconstructedDepthLevelEntry) == 448);
 
 [[nodiscard]] inline std::uint32_t latency_fraction_ns(
     std::int64_t exchange_ns, std::int64_t local_ns) noexcept {
@@ -192,6 +197,9 @@ public:
       : ring_(ring) {}
 
   Result<void> write(const Record& r) override {
+    if (r.depth > gconf::shm::v2::kMaxDepth) {
+      return std::unexpected(Error::BookDepthUnsupported);
+    }
     ring_->publish(make_depth_level_payload(r));
     ++published_;
     return {};
@@ -211,6 +219,57 @@ public:
 
 private:
   gconf::shm::v2::DepthLevelRing* ring_;
+  std::uint64_t published_{0};
+};
+
+[[nodiscard]] inline gconf::shm::v2::ReconstructedDepthLevelPayload
+make_reconstructed_depth_payload(const Record& record) noexcept {
+  gconf::shm::v2::ReconstructedDepthLevelPayload payload{};
+  payload.exch_ns = record.ts_ns;
+  payload.local_ns = record.local_ns;
+  payload.update_id = record.update_id;
+  payload.symbol_lid = record.gid;
+  payload.price_scale = record.price_scale;
+  payload.qty_scale = record.qty_scale;
+  payload.depth = record.depth;
+  std::copy_n(record.bid_px.begin(), record.depth, payload.bid_px);
+  std::copy_n(record.bid_qty.begin(), record.depth, payload.bid_qty);
+  std::copy_n(record.ask_px.begin(), record.depth, payload.ask_px);
+  std::copy_n(record.ask_qty.begin(), record.depth, payload.ask_qty);
+  return payload;
+}
+
+class ReconstructedDepthSink : public Sink {
+public:
+  explicit ReconstructedDepthSink(
+      gconf::shm::v2::ReconstructedDepthLevelRing* ring)
+      : ring_(ring) {}
+
+  Result<void> write(const Record& record) override {
+    if (record.depth != 10
+        && record.depth != 20
+        && record.depth != gconf::shm::v2::RECONSTRUCTED_DEPTH_LEVELS) {
+      return std::unexpected(Error::BookDepthUnsupported);
+    }
+    ring_->publish(make_reconstructed_depth_payload(record));
+    ++published_;
+    return {};
+  }
+
+  void on_finish(bool) override {
+    spdlog::info(
+        "reconstructed_depth: published={} capacity={} head={}",
+        published_,
+        gconf::shm::v2::ReconstructedDepthLevelRing::CAP,
+        ring_->head.load(std::memory_order_acquire));
+  }
+
+  [[nodiscard]] std::uint64_t published() const noexcept {
+    return published_;
+  }
+
+private:
+  gconf::shm::v2::ReconstructedDepthLevelRing* ring_;
   std::uint64_t published_{0};
 };
 
