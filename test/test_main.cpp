@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <gconf/shm/v2/booktick_board.h>
+#include <gconf/shm/v2/canonical_trade_ring.h>
 #include <gconf/shm/v2/trade_board.h>
 
 #include "core/clock.hpp"
@@ -289,6 +290,8 @@ static void test_config() {
   CHECK(parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",format=\"auto\",kind=\"book\"}\noutput={path=\"/s\"}")).has_value());      // auto 受支持
   CHECK(parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",kind=\"book\"}\noutput={path=\"/s\",type=\"reconstructed_depth\"}")).has_value());
   CHECK(!parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",kind=\"trade\"}\noutput={path=\"/s\",type=\"reconstructed_depth\"}")).has_value());
+  CHECK(parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",kind=\"trade\"}\noutput={path=\"/s\",type=\"canonical_trade\"}")).has_value());
+  CHECK(!parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",kind=\"book\"}\noutput={path=\"/s\",type=\"canonical_trade\"}")).has_value());
   CHECK(!parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",kind=\"book\"}\noutput={path=\"/s\",type=\"guessed\"}")).has_value());
   CHECK(parse_config(toml::parse("[[replays]]\ninput={dir=\"d\",kind=\"book\"}\noutput={path=\"/s\"}\nstart=\"2026-06-23 01:00:00\"\nend=\"2026-06-23 01:00:00\"")).has_value());  // start==end 单点窗放行
   // per-replay datetime 窗口 → 整秒 ns
@@ -454,6 +457,41 @@ static void test_e2e() {
     });
     CHECK(n == 1 && ts == 2000 && px == 6884 && side == 1);
     CHECK(lid == 19 && shm_fraction == 200 && update_id == 987);
+  }
+  // canonical trade sink preserves validated input and rejects regressions.
+  {
+    auto ring = std::make_unique<v2::CanonicalTradeRing>();
+    v2::seg_init(ring->hdr, v2::SegSpec<v2::CanonicalTradeRing>::kind,
+                 v2::SegSpec<v2::CanonicalTradeRing>::entry_size,
+                 v2::SegSpec<v2::CanonicalTradeRing>::capacity,
+                 v2::SegSpec<v2::CanonicalTradeRing>::schema_hash, 0);
+    CanonicalTradeSink sink(ring.get());
+    Record first;
+    first.kind = Kind::Trade;
+    first.ts_ns = 1'000'000'000;
+    first.local_ns = 1'000'000'200;
+    first.gid = 19;
+    first.trade_id = 658'247'265;
+    first.px = 4'104;
+    first.qty = 465;
+    CHECK(sink.write(first).has_value());
+    Record second = first;
+    second.trade_id = 658'247'266;
+    second.qty = 3'855;
+    CHECK(sink.write(second).has_value());
+    CHECK(ring->head.load(std::memory_order_acquire) == 2);
+    Record regressed = second;
+    regressed.trade_id = 658'247'265;
+    CHECK(!sink.write(regressed).has_value());
+    Record zero = second;
+    zero.trade_id += 1;
+    zero.px = 0;
+    zero.qty = 0;
+    CHECK(!sink.write(zero).has_value());
+    Record timestamp_regression = second;
+    timestamp_regression.trade_id += 1;
+    timestamp_regression.ts_ns -= 1;
+    CHECK(!sink.write(timestamp_regression).has_value());
   }
   // csv 解析(临时文件):编码正确 + 未知符号跳过
   {

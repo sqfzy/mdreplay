@@ -11,7 +11,7 @@ CSV / JSONL
     │
     ├── 1 档 book  ──▶ BookTickBoard<27>
     ├── 5/10/15/20 档 book ──▶ DepthLevelRing（capacity=32768）
-    └── trade ──▶ TradeRing（capacity=8192）
+    └── trade ──▶ TradeRing（8192）或 CanonicalTradeRing（32768）
 ```
 
 当前 ABI 由子模块 `gconf/` 固定。所有行情 payload 的 `symbol_lid`
@@ -50,6 +50,9 @@ scale 溢出不会静默混入 SHM。
   `update_id`。
 - `TradeRing`：8192 条广播环；写入 `symbol_lid`、`is_buy_maker`、定点价量、交易所时间、
   延迟 fraction 和交易 `update_id`。
+- `CanonicalTradeRing`：32768 条广播环；仅由显式 `output.type="canonical_trade"` 选择。
+  mdreplay 不清洗、不等待、不排序，只验证正价量、非零且按 LID 递增的 trade ID 与非递减
+  交易所时间，随后原样发布。输入必须已经过与生产 market preprocessor 相同的预处理。
 - create 模式通过 gconf `SegSpec` 一致的 kind、entry size、capacity、schema hash 建段；attach
   模式校验 ABI。Schema 不兼容时拒绝启动。
 - replay 段是被动制品，不提供 owner heartbeat；段头时间和 creator pid 归零，以保持
@@ -72,7 +75,7 @@ scale 溢出不会静默混入 SHM。
 | `replays[].input.kind` | string / `book` | `book/trade` | TOML | 每路行情角色不同 |
 | `replays[].output.path` | string / 无 | 唯一 POSIX SHM 名 | TOML | 隔离实验必须换段名 |
 | `replays[].output.create` | bool / `true` | bool | TOML | 新建或 attach 取决于编排方式 |
-| `replays[].output.type` | string / `auto` | `auto/reconstructed_depth` | TOML | 重建Top25 ring与普通多档ring使用不同ABI |
+| `replays[].output.type` | string / `auto` | `auto/reconstructed_depth/canonical_trade` | TOML | 重建Top25、canonical trade与普通行情使用不同ABI |
 | `replays[].start/end` | UTC datetime / 无界 | `start<=end` | TOML | 目标回放窗口随实验变化 |
 | `flow_control.path` | string / 无 | POSIX SHM 名 | TOML | 严格实验必须使用隔离 sidecar |
 | `flow_control.settle_delay_ms` | int / `100` | `0..5000` | TOML | local-time 批次需覆盖封桶等待 |
@@ -93,7 +96,7 @@ end    = "2026-08-12 22:00:05"
 
 [[replays]]
 input  = { format = "csv", dir = "/data/trade", kind = "trade" }
-output = { path = "/shm_replay_bn_swap_trade", create = true }
+output = { path = "/shm_replay_bn_swap_trade", create = true, type = "canonical_trade" }
 
 [flow_control]
 path = "/shm_replay_tickfeat_flow"
@@ -114,8 +117,12 @@ progress_sec = 5
 当前TFRAW03的10档输入写入同一25档容量ABI并保留`depth=10`，另兼容
 `depth=20`，不会伪造未提供的更深档位。
 
+`output.type="canonical_trade"`只接受trade输入并创建`CanonicalTradeRing<32768>`。它不会
+把旧原始TradeRing数据自动变成canonical数据；乱序、重复/缺失ID、时间回退或非正价量均拒绝。
+
 `[flow_control]` 整个 section 可选；缺失时行为与普通回放相同。启用时固定要求恰好一个
-`DepthLevelRing` 输出和一个 `TradeRing` 输出，且两者均 `create=true`。mdreplay 按 `local_ns`
+一个 depth ring 输出和一个 trade ring 输出，且两者均 `create=true`。容量从实际输出 ABI
+读取，因此 strict replay 同时支持8192原始TradeRing与32768 CanonicalTradeRing。mdreplay 按 `local_ns`
 秒边界发布至 `T + settle_delay_ms`，然后写入 sidecar：
 
 ```text

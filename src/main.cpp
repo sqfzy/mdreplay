@@ -153,11 +153,13 @@ struct Output {
   std::unique_ptr<mdreplay::Sink> sink;
   Role role;
   const std::atomic<std::uint64_t>* published_head{nullptr};
+  std::uint64_t capacity{0};
   bool created{false};
 };
 
 // auto: book depth==1 → BookTickBoard，2..20 → DepthLevelRing，25 → reconstructed ring。
-// reconstructed_depth: book depth10/20/25 → reconstructed ring。trade → TradeRing。
+// reconstructed_depth: book depth10/20/25 → reconstructed ring。
+// canonical_trade: trade → CanonicalTradeRing。
 [[nodiscard]] Result<Output> open_output(const mdreplay::OutputCfg& o, Kind kind, std::size_t depth) {
   const bool reconstructed = kind == Kind::Book
       && (o.type == "reconstructed_depth"
@@ -182,6 +184,7 @@ struct Output {
         std::make_unique<mdreplay::ReconstructedDepthSink>(ring),
         Output::Role::DepthLevel,
         &ring->head,
+        ring->CAP,
         o.create};
   }
   if (kind == Kind::Book && depth == 1) {  // BBO:走生产 BookTickBoard,逐字节不变
@@ -193,6 +196,7 @@ struct Output {
         std::make_unique<mdreplay::BookSink>(board),
         Output::Role::BookTick,
         nullptr,
+        0,
         o.create};
   }
   if (kind == Kind::Book) {  // depth2..20:逐条发布生产 depth_level 更新
@@ -208,6 +212,20 @@ struct Output {
         std::make_unique<mdreplay::DepthLevelSink>(ring),
         Output::Role::DepthLevel,
         &ring->head,
+        ring->CAP,
+        o.create};
+  }
+  if (o.type == "canonical_trade") {
+    auto seg = mdreplay::open_segment<v2::CanonicalTradeRing>(
+        o.path, o.create);
+    if (!seg) return std::unexpected(seg.error());
+    auto* ring = reinterpret_cast<v2::CanonicalTradeRing*>(seg->base());
+    return Output{
+        std::move(*seg),
+        std::make_unique<mdreplay::CanonicalTradeSink>(ring),
+        Output::Role::Trade,
+        &ring->head,
+        ring->CAP,
         o.create};
   }
   auto seg = mdreplay::open_segment<v2::TradeRing>(o.path, o.create);
@@ -218,6 +236,7 @@ struct Output {
       std::make_unique<mdreplay::TradeSink>(ring),
       Output::Role::Trade,
       &ring->head,
+      ring->CAP,
       o.create};
 }
 
@@ -300,11 +319,11 @@ struct FlowControlHeads {
   const Output& output = outputs[tagged.unit];
   if (output.role == Output::Role::DepthLevel) {
     return output.published_head->load(std::memory_order_relaxed)
-        - depth_start_head < v2::DepthLevelRing::CAP;
+        - depth_start_head < output.capacity;
   }
   if (output.role == Output::Role::Trade) {
     return output.published_head->load(std::memory_order_relaxed)
-        - trade_start_head < v2::TradeRing::CAP;
+        - trade_start_head < output.capacity;
   }
   return false;
 }
@@ -445,7 +464,9 @@ struct FlowControlHeads {
 void log_replay_opened(std::size_t unit, const mdreplay::InputCfg& in, std::size_t n_sources,
                        Kind kind, std::size_t depth, const mdreplay::ReplayCfg& rc) {
   const char* seg = (kind != Kind::Book)
-      ? "TradeRing"
+      ? (rc.output.type == "canonical_trade"
+             ? "CanonicalTradeRing(32768)"
+             : "TradeRing(8192)")
       : ((rc.output.type == "reconstructed_depth"
           || depth == v2::RECONSTRUCTED_DEPTH_LEVELS)
              ? "ReconstructedDepthLevelRing(10/20/25档)"

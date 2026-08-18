@@ -34,7 +34,7 @@ struct InputCfg {
 struct OutputCfg {
   std::string path;          // shm 段名(/开头)
   bool        create{true};  // 建段(O_TRUNC 幂等)or attach
-  std::string type{"auto"}; // auto | reconstructed_depth
+  std::string type{"auto"}; // auto | reconstructed_depth | canonical_trade
 };
 
 // 一路回放单元:input → output,带本路独立时间窗(per-replay)。多路共享顶层 realtime/init_ts 一条时钟。
@@ -221,9 +221,10 @@ parse_flow_control(const toml::table& table) {
       return std::unexpected(Error::ConfigInvalid);
     }
     if (r.output.type != "auto"
-        && r.output.type != "reconstructed_depth") {
+        && r.output.type != "reconstructed_depth"
+        && r.output.type != "canonical_trade") {
       spdlog::error(
-          "config: replay#{} output.type='{}' 非 auto/reconstructed_depth",
+          "config: replay#{} output.type='{}' 非 auto/reconstructed_depth/canonical_trade",
           i, r.output.type);
       return std::unexpected(Error::ConfigInvalid);
     }
@@ -231,6 +232,12 @@ parse_flow_control(const toml::table& table) {
         && r.output.type == "reconstructed_depth") {
       spdlog::error(
           "config: replay#{} reconstructed_depth 只接受 book 输入", i);
+      return std::unexpected(Error::ConfigInvalid);
+    }
+    if (r.input.kind != "trade"
+        && r.output.type == "canonical_trade") {
+      spdlog::error(
+          "config: replay#{} canonical_trade 只接受 trade 输入", i);
       return std::unexpected(Error::ConfigInvalid);
     }
     if (!seen_paths.insert(r.output.path).second) {  // 段名两两不同,防多路互覆盖同段

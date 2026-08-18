@@ -5,11 +5,13 @@
 //   DepthLevelSink 多档(≤20) Book Record → DepthLevelRing.publish。
 //   ReconstructedDepthSink 10/20/25档 Book Record → reconstructed Top25 ring。
 //   TradeSink      Trade Record → TradeRing.publish(fetch_add + seqlock)。
+//   CanonicalTradeSink 已预处理 Trade Record → CanonicalTradeRing。
 //
 // create=true:O_TRUNC 清零重建(幂等可复现)→ seg_init 写段头(zeroed 内存即各段初始态)。
 // create=false:attach → seg_check;BadMagic/BadVersion/AbiMismatch → SegMismatch,SchemaDrift 容忍。
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -23,6 +25,7 @@
 #include <spdlog/spdlog.h>
 
 #include <gconf/shm/v2/booktick_board.h>
+#include <gconf/shm/v2/canonical_trade_ring.h>
 #include <gconf/shm/v2/depth_level_board.h>
 #include <gconf/shm/v2/depth_level_ring.h>
 #include <gconf/shm/v2/reconstructed_depth_level_ring.h>
@@ -36,8 +39,12 @@ static_assert(mdreplay::kMaxDepth == gconf::shm::v2::RECONSTRUCTED_DEPTH_LEVELS)
 static_assert(mdreplay::kMaxDepth >= gconf::shm::v2::kMaxDepth);
 static_assert(gconf::sym::bnFu::N_LIDS == 27);
 static_assert(gconf::shm::v2::TRADE_RING_CAP == 8192);
+static_assert(gconf::shm::v2::CANONICAL_TRADE_RING_CAP == 32768);
 static_assert(sizeof(gconf::shm::v2::TradePayload) == 56);
 static_assert(sizeof(gconf::shm::v2::TradeEntry) == 64);
+static_assert(
+    gconf::shm::v2::SegSpec<gconf::shm::v2::CanonicalTradeRing>::entry_size
+    == 64);
 #include "output/sink.hpp"
 
 namespace mdreplay {
@@ -310,6 +317,70 @@ public:
 private:
   gconf::shm::v2::TradeRing* ring_;
   std::uint64_t              published_{0};
+};
+
+struct CanonicalTradeSequenceState {
+  std::uint64_t trade_id{0};
+  std::int64_t exchange_ns{0};
+};
+
+class CanonicalTradeSink : public Sink {
+public:
+  explicit CanonicalTradeSink(gconf::shm::v2::CanonicalTradeRing* ring)
+      : ring_(ring) {}
+
+  Result<void> write(const Record& record) override {
+    if (record.gid >= sequences_.size() || record.ts_ns <= 0
+        || record.px == 0 || record.qty == 0 || record.trade_id == 0) {
+      spdlog::error(
+          "canonical_trade: invalid values lid={} trade_id={} ts_ns={} price={} quantity={}",
+          record.gid, record.trade_id, record.ts_ns, record.px, record.qty);
+      return std::unexpected(Error::ConfigInvalid);
+    }
+    CanonicalTradeSequenceState& sequence = sequences_[record.gid];
+    if ((sequence.trade_id != 0 && record.trade_id <= sequence.trade_id)
+        || (sequence.exchange_ns != 0
+            && record.ts_ns < sequence.exchange_ns)) {
+      spdlog::error(
+          "canonical_trade: order violation lid={} trade_id={} previous_trade_id={} "
+          "ts_ns={} previous_ts_ns={}",
+          record.gid, record.trade_id, sequence.trade_id, record.ts_ns,
+          sequence.exchange_ns);
+      return std::unexpected(Error::ConfigInvalid);
+    }
+    sequence.trade_id = record.trade_id;
+    sequence.exchange_ns = record.ts_ns;
+
+    gconf::shm::v2::TradePayload payload{};
+    payload.exch_ns = record.ts_ns;
+    payload.px = record.px;
+    payload.qty = record.qty;
+    payload.symbol_lid = record.gid;
+    payload.is_buy_maker = record.side;
+    payload.price_scale = record.price_scale;
+    payload.qty_scale = record.qty_scale;
+    payload.shm_t_ns_frac = latency_fraction_ns(record.ts_ns, record.local_ns);
+    payload.update_id = record.trade_id;
+    ring_->publish(payload);
+    ++published_;
+    return {};
+  }
+
+  void on_finish(bool flow_control_enabled) override {
+    constexpr std::uint64_t capacity =
+        gconf::shm::v2::CANONICAL_TRADE_RING_CAP;
+    if (published_ > capacity && !flow_control_enabled) {
+      spdlog::warn(
+          "canonical_trade 共发布 {} 条 > 环容量 {}，无 ACK 流控的消费者可能套圈",
+          published_, capacity);
+    }
+  }
+
+private:
+  gconf::shm::v2::CanonicalTradeRing* ring_;
+  std::array<CanonicalTradeSequenceState, gconf::sym::bnFu::N_LIDS>
+      sequences_{};
+  std::uint64_t published_{0};
 };
 
 }  // namespace mdreplay

@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `mdreplay` 是一个**独立、普适**的逐笔行情回放器:读录制的行情文件(csv/json 输入),按时序重放到 **gconf v1.2.2 shm 段**。主用途是给下游(特征引擎等)当实盘 WS feed 的替身。
 
-> **gconf 输出契约**:book 单档 BBO → `BookTickBoard`；多档 book → `DepthLevelRing`；trade → `TradeRing`。book 输入必填交易所 `update_id`。单档 board 采用 latest-wins，多档 ring 原序保留每个版本，不按 update_id 清洗。符号使用 Binance Futures 27 币 LID。
+> **gconf 输出契约**:book 单档 BBO → `BookTickBoard`；多档 book → `DepthLevelRing`；trade 默认 → `TradeRing`，显式 `canonical_trade` → `CanonicalTradeRing`。book 输入必填交易所 `update_id`。单档 board 采用 latest-wins，多档 ring 原序保留每个版本，不按 update_id 清洗。符号使用 Binance Futures 27 币 LID。
 >
 > **多档契约**:book 档数支持 `{1,5,10,15,20,25}`。auto模式下`depth==1` → `BookTickBoard`，`2..20` → `DepthLevelRing`，`25` → `ReconstructedDepthLevelRing`。显式`reconstructed_depth`允许当前10档TFRAW03、兼容20档输入与完整25档输入写入同一25档容量ABI。
 
@@ -57,7 +57,7 @@ bash test/repro_e2e.sh                        # 端到端(可复现守门):同�
 
 ```
 input/<fmt>  →  core(归并 + 节奏)  →  output(shm)
- csv / json       merge / clock / window     BookTickBoard / DepthLevelRing / TradeRing
+ csv / json       merge / clock / window     BookTickBoard / DepthLevelRing / TradeRing / CanonicalTradeRing
    ↓ 解析 Record       ↓ 全局有序 + 限速          ↓ 写 gconf v1.2.2 段
 ```
 
@@ -65,7 +65,7 @@ input/<fmt>  →  core(归并 + 节奏)  →  output(shm)
 
 - **`input/`**:按格式可插拔的流式解析器。每个源只缓冲一条 Record；book 档数只接受 `{1,5,10,15,20,25}`，残缺、跳档和越界输入直接拒绝，不截断也不补齐。
 - **`core/`**:格式无关回放核心。`merge.hpp` 用小顶堆做 N 路归并,序 = `(ts_ns, 源序)` 稳定 tiebreak(**通用规则,不含任何 venue 口径**);**每条产出带 `unit`(= 哪个 [[replays]])供路由**,并**按 unit 的 per-replay 窗口** `[start,end]` 过滤(全局 sources 按 unit-major 拼接 → 源下标天然编码 `(unit,源内序)`,单 unit 时退化为旧行为逐字节一致)。`clock.hpp` 绝对虚拟时钟(延迟 = `(ts - ts0) × realtime`,**不累积漂移**,steady_clock;**数据原点 ts0**:默认锚首个被回放事件,配顶层 `init_ts` 则手动定 t0、早于 t0 的事件偏移钳 0;pacing 分块睡可被停止信号 ≤100ms 打断);`window.hpp` 时间窗 sentinel(`kNoStart/kNoEnd`);`fixed.hpp` 定点编解码;`skip.hpp` 跳过分原因统计(`SkipStats`);`config.hpp` toml 解析 + 启动期校验;`report.hpp` 进度观测。
-- **`output/`**:只剩 SHM。`BookSink` 写 BBO board，`DepthLevelSink` 将每个完整多档版本发布到 `DepthLevelRing`，`TradeSink` 发布到 `TradeRing`。多档路径不去重，保证 replay 不清洗输入。
+- **`output/`**:只剩 SHM。`BookSink` 写 BBO board，`DepthLevelSink` 将每个完整多档版本发布到 `DepthLevelRing`，`TradeSink` 发布到 `TradeRing`，`CanonicalTradeSink` 验证已预处理成交后发布到32768容量ring。所有 sink 都不替输入排序或清洗。
 
 > **每路档数流向**:`main` 对每个 `[[replays]]` 走 `load_one_replay` —— 先 `load_sources`(book 自动识别档数→写进 `Record.depth`)、再 `detect_depth` 取首条档数、据此 `open_output` 选段;各路源拼进全局列表(记 `unit`)。即每路「先载入、后开输出」,全部载完再全局归并回放。
 
